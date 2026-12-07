@@ -58,7 +58,8 @@ typedef enum {
     AUTO_INFO_CONNECTING,   /* on, no reading yet */
     AUTO_INFO_ACTIVE,       /* on, following the sensor */
     AUTO_INFO_NO_READING,   /* on, the sensor reports "unavailable" */
-    AUTO_INFO_OFFLINE       /* on, Home Assistant does not answer: the schedule rules */
+    AUTO_INFO_OFFLINE,      /* on, Home Assistant does not answer: the schedule rules */
+    AUTO_INFO_PAUSED        /* on, paused: only the built-in display is connected */
 } AutoInfoState;
 
 typedef struct {
@@ -86,9 +87,16 @@ void UI_SetRangeChangeCallback(RangeChangeCallback cb);
 
 /* Called when the user manually changes brightness via the popup slider,
    so the schedule can suspend itself. masterLevel is the All Monitors level
-   that was set, or -1 when the slider of a single monitor moved. */
-typedef void (*ManualChangeCallback)(int masterLevel);
+   that was set, or -1 when the slider of a single monitor moved; then
+   monitorIndex is that monitor, otherwise -1. */
+typedef void (*ManualChangeCallback)(int masterLevel, int monitorIndex);
 void UI_SetManualChangeCallback(ManualChangeCallback cb);
+
+/* Writes an All Monitors level to the monitors. Without it the popup maps
+   the level through each range (Monitor_SetAllBrightness); with auto
+   brightness a monitor with its own curve moves differently. */
+typedef BOOL (*MasterApply)(int masterLevel);
+void UI_SetMasterApply(MasterApply apply);
 
 /* Where the All Monitors slider gets its level. Without it the popup reads
    the level back from the monitors. */
@@ -127,7 +135,7 @@ void UI_ShowScheduleEditor(HWND hwndOwner, Settings *s);
 
 /* Show the settings window. On Save it writes the edited values into *s and
    posts WM_COMMAND(IDM_SETTINGS_SAVED) to hwndOwner. */
-void UI_ShowSettings(HWND hwndOwner, Settings *s);
+void UI_ShowSettings(HWND hwndOwner, Settings *s, const MonitorList *monitors);
 
 /* Home Assistant window: URL, token and the illuminance sensor list. Save
    writes the URL, the token and the chosen sensor into *s and posts

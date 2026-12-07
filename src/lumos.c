@@ -19,6 +19,7 @@
 #include "remote.h"
 #include "hass.h"
 #include "ambient.h"
+#include "autolevel.h"
 #include "layout.h"
 #include "winpos.h"
 
@@ -148,7 +149,11 @@ static HWND         g_hwndPopup;
 static MonitorList  g_monitors;
 static Settings     g_settings;
 static NOTIFYICONDATAW g_nid;
-static HHOOK        g_mouseHook;
+static HHOOK        g_mouseHook;      /* owned by the hook thread */
+static HANDLE       g_hookThread;     /* runs the WH_MOUSE_LL hook, see MouseHookThread */
+static DWORD        g_hookThreadId;
+static HWND         g_hookTrayHwnd;   /* tray icon identity for the hook thread, set before it starts */
+static UINT         g_hookTrayId;
 static HPOWERNOTIFY g_hPowerNotify;   /* GUID_CONSOLE_DISPLAY_STATE registration */
 static HDEVNOTIFY   g_hMonitorNotify; /* GUID_DEVINTERFACE_MONITOR registration */
 static LayoutState  g_layout;         /* window restore state machine (layout.c) */
@@ -166,6 +171,13 @@ static int          g_scheduleLastApplied = -1;    /* last brightness pushed by 
 static int          g_masterTarget = -1;      /* intended base percent, tracked across hotkey presses */
 static BOOL         g_autoSavePending;  /* a learned curve point waits to be saved (AUTO_SAVE_TIMER_ID) */
 static BOOL         g_idleDimmed = FALSE;     /* TRUE while the idle level is on the monitors */
+static BOOL         g_autoPaused = FALSE;     /* undocked: auto brightness and the schedule stop (Auto_PauseWanted) */
+/* A fade in progress: item 0 is the All Monitors level, item i + 1 monitor i
+   of the list it started with (g_autoFadeMonitors monitors). */
+static AutoFade      g_autoFade;
+static BOOL          g_autoFading;
+static int           g_autoFadeMonitors;
+typedef char kFadeFitsMonitors[(MAX_MONITORS + 1 <= AUTOFADE_MAX) ? 1 : -1];
 static DWORD        g_rescanStartTick = 0;    /* when the current worker was launched */
 static DWORD        g_rescanGeneration = 0;   /* incremented per launch */
 static DWORD        g_rescanAwaitedGen = 0;   /* the only generation whose result we accept */
@@ -179,7 +191,7 @@ static BOOL         g_hotkeysSuspended = FALSE;    /* released while Settings ca
 static DWORD        g_trayRightClickTick = 0;      /* last right button down or up on the icon */
 static DWORD        g_trayKeySelectTick = 0;       /* last NIN_KEYSELECT */
 static DWORD        g_lastRemoteTick = 0;          /* last lumosctl command, counted as activity */
-static int          g_wheelPending = 0;            /* tray wheel notches not applied yet (hook and handler share the UI thread) */
+static volatile LONG g_wheelPending = 0;           /* tray wheel notches not applied yet (written by the hook thread) */
 static BOOL         g_remoteSeen = FALSE;          /* g_lastRemoteTick is valid */
 #define TRAY_CLICK_WINDOW_MS 1000
 
@@ -202,7 +214,7 @@ static int  FirstFailedHotkey(void);
 static void ShowContextMenu(HWND hwnd, const POINT *anchor, BOOL fromKeyboard);
 static void HandleHotkey(int id);
 static BOOL ApplyPreset(int index);
-static void InstallMouseHook(void);
+static void ConfigureMouseHook(void);
 static void RemoveMouseHook(void);
 static void ScheduleRescan(HWND hwnd);
 static void ScheduleRescanFromTrigger(HWND hwnd);
@@ -218,16 +230,23 @@ typedef struct { HWND hwnd; DWORD gen; } RescanArgs;
 static void Schedule_ApplyNow(void);
 static void Schedule_Suspend(void);
 static void ManualChange(void);
-static void PopupChange(int masterLevel);
+static void PopupChange(int masterLevel, int monitorIndex);
+static void ManualMonitorChange(int index);
+static BOOL OnlyOneControllable(void);
+static BOOL ApplyMaster(int level);
+static int  MonitorLevelFor(int i, int master);
 static int  MasterTargetFromMonitors(void);
 static int  DisplayedMasterLevel(void);
 static void Idle_Tick(void);
 static void Idle_Restore(void);
 static BOOL Auto_Owns(void);
 static void Auto_Apply(BOOL force);
-static void Auto_Learn(void);
+static void Auto_Learn(int index);
 static void Auto_Configure(void);
 static void Auto_StopRamp(void);
+static BOOL Auto_PauseWanted(void);
+static BOOL Auto_UpdatePause(void);
+static void Auto_StartFade(int target);
 
 /* A monitor's range changed in the popup. Save it, then put every monitor
    back on the current master level so the change shows at once: matching two
@@ -241,7 +260,12 @@ static void RangeChanged(int masterLevel)
         return;   /* the idle level owns the monitors; the restore uses the new range */
     if (g_masterTarget < 0)
         g_masterTarget = masterLevel;
-    Monitor_SetAllBrightness(&g_monitors, g_masterTarget);
+    /* A fade holds targets computed with the old range and would write over
+       the change, so it starts again with the new one. */
+    if (g_autoFading)
+        Auto_StartFade(g_autoFade.to[0]);
+    else
+        ApplyMaster(g_masterTarget);
 }
 
 /* ---- Entry Point ---- */
@@ -328,13 +352,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLineA, int showCmd
     /* Tray icon, hotkeys, mouse hook */
     CreateTrayIcon(g_hwndHidden);
     RegisterHotkeys(g_hwndHidden);
-    InstallMouseHook();
+    ConfigureMouseHook();
 
     /* Brightness schedule: suspend on manual slider changes, tick every minute,
        and apply the current time slot immediately at startup. */
     UI_SetManualChangeCallback(PopupChange);
+    UI_SetMasterApply(ApplyMaster);
     UI_SetMasterLevelSource(DisplayedMasterLevel);
     SetTimer(g_hwndHidden, SCHEDULE_TIMER_ID, SCHEDULE_TICK_MS, NULL);
+    g_autoPaused = Auto_PauseWanted();   /* started undocked: the schedule must not run either */
     Schedule_ApplyNow();
 
     /* Idle auto-dim tick. Always armed: the handler returns at once when the
@@ -412,8 +438,10 @@ static void RemoveTrayIcon(void)
 
 #ifdef DEBUG
 static FILE *g_dbgLog = NULL;
+static SRWLOCK g_dbgLogLock = SRWLOCK_INIT;   /* the hook thread logs too */
 static void DbgLog(const char *fmt, ...)
 {
+    AcquireSRWLockExclusive(&g_dbgLogLock);
     if (!g_dbgLog) {
         /* Same folder as config.ini, for the reason explained in monitor.c. */
         WCHAR path[MAX_PATH];
@@ -426,7 +454,10 @@ static void DbgLog(const char *fmt, ...)
         }
         g_dbgLog = _wfopen(path, L"a");
     }
-    if (!g_dbgLog) return;
+    if (!g_dbgLog) {
+        ReleaseSRWLockExclusive(&g_dbgLogLock);
+        return;
+    }
     SYSTEMTIME st;
     GetLocalTime(&st);
     fprintf(g_dbgLog, "[%02d:%02d:%02d.%03d] ",
@@ -437,6 +468,7 @@ static void DbgLog(const char *fmt, ...)
     va_end(ap);
     fprintf(g_dbgLog, "\n");
     fflush(g_dbgLog);
+    ReleaseSRWLockExclusive(&g_dbgLogLock);
 }
 #else
 #define DbgLog(...) ((void)0)
@@ -610,8 +642,8 @@ static BOOL IsCursorOverTrayIcon(POINT ptPhysical)
     NOTIFYICONIDENTIFIER nii;
     memset(&nii, 0, sizeof(nii));
     nii.cbSize = sizeof(nii);
-    nii.hWnd = g_nid.hWnd;
-    nii.uID = g_nid.uID;
+    nii.hWnd = g_hookTrayHwnd;
+    nii.uID = g_hookTrayId;
     RECT rcIcon;
     HRESULT hr = Shell_NotifyIconGetRect(&nii, &rcIcon);
     if (SUCCEEDED(hr)) {
@@ -627,42 +659,109 @@ static BOOL IsCursorOverTrayIcon(POINT ptPhysical)
     return FALSE;
 }
 
+/* Mouse events that reach the hook this late mean the hook thread was busy,
+   and the user saw the cursor stop for that long. Debug build only. */
+#define HOOK_LAG_LOG_MS 50
+
 static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-    if (nCode >= 0 && wParam == WM_MOUSEWHEEL) {
+    if (nCode >= 0) {
         MSLLHOOKSTRUCT *mhs = (MSLLHOOKSTRUCT *)lParam;
-        DbgLog("WM_MOUSEWHEEL at [%d,%d] mouseData=0x%08X",
-               (int)mhs->pt.x, (int)mhs->pt.y, (unsigned)mhs->mouseData);
-        if (IsCursorOverTrayIcon(mhs->pt)) {
-            /* Notches are counted, not posted one by one. A brightness step
-               keeps the UI thread busy for 150 ms or more (DDC and WMI writes),
-               and a fast scroll sends 10 to 20 notches a second; one message per
-               notch built a queue that kept the brightness moving long after
-               the wheel stopped. The handler applies all pending notches in
-               one write. */
-            short delta = (short)HIWORD(mhs->mouseData);
-            int before = g_wheelPending;
-            g_wheelPending += (delta > 0) ? 1 : -1;
-            if (before == 0)
-                PostMessageW(g_hwndHidden, WM_APP_WHEEL, 0, 0);
-            return 1;
+#ifdef DEBUG
+        DWORD lag = GetTickCount() - mhs->time;
+        if (lag >= HOOK_LAG_LOG_MS && lag < 60000)
+            DbgLog("hook: mouse event 0x%04X delivered %lu ms late",
+                   (unsigned)wParam, (unsigned long)lag);
+#endif
+        if (wParam == WM_MOUSEWHEEL) {
+            DbgLog("WM_MOUSEWHEEL at [%d,%d] mouseData=0x%08X",
+                   (int)mhs->pt.x, (int)mhs->pt.y, (unsigned)mhs->mouseData);
+            if (IsCursorOverTrayIcon(mhs->pt)) {
+                /* Notches are counted, not posted one by one. A brightness step
+                   keeps the UI thread busy for 150 ms or more (DDC and WMI
+                   writes), and a fast scroll sends 10 to 20 notches a second;
+                   one message per notch built a queue that kept the brightness
+                   moving long after the wheel stopped. The handler applies all
+                   pending notches in one write. */
+                short delta = (short)HIWORD(mhs->mouseData);
+                LONG before = InterlockedExchangeAdd(&g_wheelPending, (delta > 0) ? 1 : -1);
+                if (before == 0)
+                    PostMessageW(g_hwndHidden, WM_APP_WHEEL, 0, 0);
+                return 1;
+            }
         }
     }
     return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
 }
 
-static void InstallMouseHook(void)
+/* The WH_MOUSE_LL hook runs on a thread of its own. Windows calls a low-level
+   hook on the thread that installed it, and every mouse event in the system
+   waits until that thread takes it. On the UI thread, each DDC and WMI write
+   (an auto brightness fade writes every 100 ms, 50 to 80 ms per write with an
+   external monitor) held every mouse movement back, and the cursor moved in
+   jumps (issue #5). This thread does nothing else, so it always answers at once. */
+static DWORD WINAPI MouseHookThread(LPVOID param)
 {
+    HANDLE ready = (HANDLE)param;
+    MSG msg;
+    /* Creates the thread's message queue before the hook exists, so the
+       WM_QUIT from RemoveMouseHook cannot get lost. */
+    PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, g_hInst, 0);
     DbgLog("InstallMouseHook: handle=%p err=%u", (void*)g_mouseHook, (unsigned)GetLastError());
+    SetEvent(ready);
+    if (!g_mouseHook)
+        return 1;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0)
+        DispatchMessageW(&msg);
+    UnhookWindowsHookEx(g_mouseHook);
+    g_mouseHook = NULL;
+    return 0;
+}
+
+static void InstallMouseHook(void)
+{
+    g_hookTrayHwnd = g_nid.hWnd;
+    g_hookTrayId = g_nid.uID;
+    HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ready)
+        return;
+    g_hookThread = CreateThread(NULL, 0, MouseHookThread, ready, 0, &g_hookThreadId);
+    if (g_hookThread) {
+        /* The hook should be live before the first wheel notch can arrive.
+           The thread sets the event right after SetWindowsHookExW and still
+           uses the handle until then, so the wait has no timeout. */
+        SetThreadPriority(g_hookThread, THREAD_PRIORITY_ABOVE_NORMAL);
+        WaitForSingleObject(ready, INFINITE);
+        if (!g_mouseHook) {
+            /* No hook: the thread has ended. Forget it, so the next
+               ConfigureMouseHook tries again. */
+            WaitForSingleObject(g_hookThread, 2000);
+            CloseHandle(g_hookThread);
+            g_hookThread = NULL;
+        }
+    }
+    CloseHandle(ready);
 }
 
 static void RemoveMouseHook(void)
 {
-    if (g_mouseHook) {
-        UnhookWindowsHookEx(g_mouseHook);
-        g_mouseHook = NULL;
-    }
+    if (!g_hookThread)
+        return;
+    PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
+    WaitForSingleObject(g_hookThread, 2000);
+    CloseHandle(g_hookThread);
+    g_hookThread = NULL;
+}
+
+/* The hook exists only while the tray wheel does something: with the wheel
+   set to Off, no global mouse hook is installed at all. */
+static void ConfigureMouseHook(void)
+{
+    if (g_settings.wheelMode == WHEEL_OFF)
+        RemoveMouseHook();
+    else if (!g_hookThread)
+        InstallMouseHook();
 }
 
 /* ---- Hotkeys ---- */
@@ -790,16 +889,11 @@ static BOOL StepMaster(int delta)
     if (g_masterTarget < 0)
         g_masterTarget = MasterTargetFromMonitors();
 
-    g_masterTarget += delta;
-    if (g_masterTarget < 0) g_masterTarget = 0;
-    if (g_masterTarget > 100) g_masterTarget = 100;
-
     /* No DDC read-back: Monitor_SetBrightness already stores the written
        level, and the read cost about half of every step, which made the tray
        wheel lag. */
     BOOL ok = TRUE;
-    TIMED("step: SetAllBrightness",
-          ok = Monitor_SetAllBrightness(&g_monitors, g_masterTarget));
+    TIMED("step: ApplyMaster", ok = ApplyMaster(g_masterTarget + delta));
 
     /* Update popup if visible */
     UI_RefreshPopup(g_hwndPopup, &g_monitors);
@@ -821,6 +915,48 @@ static void StepWithOsd(int delta)
     GetCursorPos(&curPos);
     HMONITOR hCurMon = MonitorFromPoint(curPos, MONITOR_DEFAULTTOPRIMARY);
     UI_ShowOSD(g_hInst, hCurMon, g_masterTarget, !UI_IsPopupVisible(g_hwndPopup));
+}
+
+/* Set one monitor by itself, as its own slider in the popup does. Without
+   auto brightness the All Monitors level becomes what the monitors show now,
+   so the next hotkey step starts from there. Shared by the tray wheel and lumosctl --monitor. */
+static BOOL SetMonitorLevel(int index, int percent)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    BOOL ok = Monitor_SetBrightness(&g_monitors.monitors[index], (DWORD)percent);
+    /* Under auto brightness the monitor gets its own curve and All Monitors
+       keeps the master curve's level. */
+    if (!Auto_Owns() || OnlyOneControllable())
+        g_masterTarget = MasterTargetFromMonitors();
+    UI_RefreshPopup(g_hwndPopup, &g_monitors);
+    ManualMonitorChange(index);
+    return ok;
+}
+
+/* Wheel notches over the tray icon, applied to what Settings chose: All
+   Monitors, or one monitor. A chosen monitor that is not connected, or does
+   not answer now, leaves the wheel on All Monitors. */
+static void WheelStep(int notches)
+{
+    int delta = notches * g_settings.step;
+    int index = (g_settings.wheelMode == WHEEL_MONITOR)
+              ? Settings_FindMonitor(&g_monitors, g_settings.wheelMonitor) : -1;
+    if (index < 0 || !g_monitors.monitors[index].controllable) {
+        StepWithOsd(delta);
+        return;
+    }
+    BrightMonitor *mon = &g_monitors.monitors[index];
+    SetMonitorLevel(index, Monitor_GetPercent(mon) + delta);
+    /* The OSD goes on the monitor that changed, with its own level, so it is
+       clear which one the wheel moved. */
+    HMONITOR hMon = mon->hMonitor;
+    if (!hMon) {
+        POINT pt;
+        GetCursorPos(&pt);
+        hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    }
+    UI_ShowOSD(g_hInst, hMon, Monitor_GetPercent(mon), !UI_IsPopupVisible(g_hwndPopup));
 }
 
 static void HandleHotkey(int id)
@@ -858,8 +994,7 @@ static void HandleHotkey(int id)
 static BOOL ApplyPreset(int index)
 {
     if (index < 0 || index >= g_settings.presetCount) return FALSE;
-    g_masterTarget = (int)g_settings.presets[index].brightness;
-    BOOL ok = Monitor_SetAllBrightness(&g_monitors, g_masterTarget);
+    BOOL ok = ApplyMaster((int)g_settings.presets[index].brightness);
     Monitor_RefreshBrightness(&g_monitors);
     UI_RefreshPopup(g_hwndPopup, &g_monitors);
 
@@ -911,8 +1046,7 @@ static int AppMasterLevel(void)
 static BOOL AppSetMaster(int percent)
 {
     RemoteActivity();
-    g_masterTarget = percent;
-    BOOL ok = Monitor_SetAllBrightness(&g_monitors, percent);
+    BOOL ok = ApplyMaster(percent);
     Monitor_RefreshBrightness(&g_monitors);
     UI_RefreshPopup(g_hwndPopup, &g_monitors);
     ManualChange();
@@ -929,13 +1063,7 @@ static BOOL AppSetMonitor(int index, int percent)
 {
     if (index < 0 || index >= g_monitors.count) return FALSE;
     RemoteActivity();
-    BOOL ok = Monitor_SetBrightness(&g_monitors.monitors[index], (DWORD)percent);
-    /* One monitor moved: the All Monitors level is what the monitors show now,
-       as after a single slider in the popup. */
-    g_masterTarget = MasterTargetFromMonitors();
-    UI_RefreshPopup(g_hwndPopup, &g_monitors);
-    ManualChange();
-    return ok;
+    return SetMonitorLevel(index, percent);
 }
 
 static BOOL AppApplyPreset(int index)
@@ -958,9 +1086,9 @@ static const AppControl kAppControl = {
 /* Worker thread: runs the slow DDC/CI enumeration OFF the UI thread, then hands
    the fresh list back via WM_APP_RESCAN_DONE. Kept off-thread because these
    calls can block for seconds while displays settle after unlock/power-on, and
-   blocking the UI thread would also stall the WH_MOUSE_LL hook that lives on it,
-   causing system-wide mouse jank. Only handle acquisition happens here; all
-   window work stays on the main thread. */
+   blocking the UI thread for that long freezes the popup, the hotkeys and the
+   menu. Only handle acquisition happens here; all window work stays on the
+   main thread. */
 static DWORD WINAPI RescanThreadProc(LPVOID param)
 {
     RescanArgs *args = (RescanArgs *)param;
@@ -1079,6 +1207,8 @@ static void Schedule_ApplyNow(void)
         return;
     if (Auto_Owns())
         return;   /* the light sensor sets the level; the schedule is the fallback */
+    if (g_autoPaused)
+        return;   /* undocked: Windows sets the built-in display */
 
     /* The idle level owns the monitors right now. Leave it alone and force a
        re-push once the user is back, since by then the schedule value for the
@@ -1113,7 +1243,7 @@ static void Schedule_ApplyNow(void)
    plain re-enumeration only reads that reset value back, it does not restore
    ours. When a schedule is active we force its current value (bypassing the
    "unchanged" guard); otherwise we re-apply the last master target. */
-static void ReapplyBrightness(void)
+static void ReapplyBrightness(BOOL afterIdle)
 {
     /* Woke up with nobody at the keyboard (display power-on, unlock by another
        session): hold the idle level instead of restoring the full one. */
@@ -1131,6 +1261,11 @@ static void ReapplyBrightness(void)
         Schedule_ApplyNow();
         return;
     }
+    /* Undocked with the pause on: Windows sets the built-in display, so a
+       wake does not push our level over it. The return from an idle dim
+       still does, because that dim was ours. */
+    if (g_autoPaused && !afterIdle)
+        return;
     if (g_masterTarget >= 0) {         /* skip if the user never set a level yet */
         TIMED("reapply(master): SetAllBrightness",
               Monitor_SetAllBrightness(&g_monitors, g_masterTarget));
@@ -1147,8 +1282,7 @@ static void ApplyMasterTo(unsigned mask)
     for (int i = 0; i < g_monitors.count; i++) {
         BrightMonitor *mon = &g_monitors.monitors[i];
         if (mask & (1u << i))
-            Monitor_SetBrightness(mon, (DWORD)BrightMap_Level(g_masterTarget,
-                                                               mon->rangeLo, mon->rangeHi));
+            Monitor_SetBrightness(mon, (DWORD)MonitorLevelFor(i, g_masterTarget));
     }
     UI_RefreshPopup(g_hwndPopup, &g_monitors);
 }
@@ -1167,8 +1301,9 @@ static void Schedule_Suspend(void)
 }
 
 /* Every manual brightness change (hotkey, wheel, slider, preset) goes through
-   here: it supersedes the idle level and suspends the schedule. */
-static void ManualChange(void)
+   here: it supersedes the idle level and suspends the schedule. index is the
+   monitor that was set by itself, or -1 for All Monitors. */
+static void ManualChangeOf(int index)
 {
     Auto_StopRamp();        /* the user's level wins over a fade in progress */
     g_idleDimmed = FALSE;   /* the user just set a level; do not restore over it */
@@ -1176,9 +1311,31 @@ static void ManualChange(void)
        not suspended then: it is not running, and a suspension would stop it
        from taking over when Home Assistant goes offline. */
     if (Auto_Owns())
-        Auto_Learn();
+        Auto_Learn(index);
     else
         Schedule_Suspend();
+}
+
+static void ManualChange(void)
+{
+    ManualChangeOf(-1);
+}
+
+/* One monitor that can be set and no other: a change of it is a change of
+   All Monitors, since there is no other monitor for it to differ from, and
+   the master curve the popup charts stays the one it follows. */
+static BOOL OnlyOneControllable(void)
+{
+    int n = 0;
+    for (int i = 0; i < g_monitors.count; i++)
+        if (g_monitors.monitors[i].controllable)
+            n++;
+    return n == 1;
+}
+
+static void ManualMonitorChange(int index)
+{
+    ManualChangeOf(OnlyOneControllable() ? -1 : index);
 }
 
 /* A popup slider moved. The next hotkey or wheel step starts from
@@ -1186,11 +1343,19 @@ static void ManualChange(void)
    directly, and a single monitor's slider sets it to what the monitors now
    show. Left alone, the next step jumped back to the level the wheel had last
    set. It is not cleared to -1 instead, because ReapplyBrightness reads -1 as
-   "never set" and would skip the restore after a wake. */
-static void PopupChange(int masterLevel)
+   "never set" and would skip the restore after a wake. Under auto brightness
+   a single monitor's slider leaves it alone: that monitor gets its own curve
+   and All Monitors stays on the master curve. */
+static void PopupChange(int masterLevel, int monitorIndex)
 {
-    g_masterTarget = (masterLevel >= 0) ? masterLevel : MasterTargetFromMonitors();
-    ManualChange();
+    if (masterLevel >= 0) {
+        g_masterTarget = masterLevel;
+        ManualChange();
+        return;
+    }
+    if (!Auto_Owns() || OnlyOneControllable())
+        g_masterTarget = MasterTargetFromMonitors();
+    ManualMonitorChange(monitorIndex);
 }
 
 /* ---- Idle auto-dim ---- */
@@ -1266,7 +1431,7 @@ static void Idle_Restore(void)
         return;
     g_idleDimmed = FALSE;   /* cleared first: ReapplyBrightness holds the idle level while set */
     DbgLog("Idle restore -> target %d", g_masterTarget);
-    TIMED("idle restore: ReapplyBrightness", ReapplyBrightness());
+    TIMED("idle restore: ReapplyBrightness", ReapplyBrightness(TRUE));
 }
 
 static void Idle_Tick(void)
@@ -1313,12 +1478,43 @@ static BOOL          g_autoOnline;      /* Home Assistant answered recently */
 static BOOL          g_autoNoReading;   /* the last answer was "unavailable" or "unknown" */
 static BOOL          g_autoWasEnabled;  /* haAutoEnabled when Auto_Configure last ran */
 static int           g_autoCurvePoints; /* learned points then, to notice a reset */
-static int           g_autoRampTarget = -1; /* level a fade is moving to, -1 for none */
+
+/* The laptop is away from its dock: Windows reports a single display and it
+   is a WMI panel. Counting the displays Windows reports, not only the ones
+   Lumos can set, keeps an external monitor without DDC/CI from looking like
+   no monitor at all. */
+static BOOL OnlyBuiltInDisplay(void)
+{
+    if (GetSystemMetrics(SM_CMONITORS) != 1)
+        return FALSE;
+    /* In Duplicate mode Windows reports one display for the panel and the
+       external monitor together, so the list must not hold an external
+       monitor either, answering or expected to answer again. */
+    BOOL builtIn = FALSE;
+    for (int i = 0; i < g_monitors.count; i++) {
+        const BrightMonitor *mon = &g_monitors.monitors[i];
+        if (!mon->controllable && !mon->awaitingAnswer)
+            continue;
+        if (mon->backend != BACKEND_WMI)
+            return FALSE;
+        builtIn = TRUE;
+    }
+    return builtIn;
+}
+
+/* Auto brightness is on, the user asked for the pause, and the laptop is
+   undocked. The pause also holds the schedule: the user wants Windows to set
+   the built-in display then, and the schedule would otherwise take over as
+   the fallback of auto brightness (issue #8). */
+static BOOL Auto_PauseWanted(void)
+{
+    return g_settings.haAutoEnabled && g_settings.haPauseUndocked && OnlyBuiltInDisplay();
+}
 
 static BOOL Auto_Configured(void)
 {
     const Settings *s = &g_settings;
-    return s->haAutoEnabled && s->haUrl[0] && s->haToken[0] && s->haSensor[0];
+    return s->haAutoEnabled && s->haUrl[0] && s->haToken[0] && s->haSensor[0] && !g_autoPaused;
 }
 
 /* Auto brightness owns the level: it is set up, Home Assistant answers, and
@@ -1351,6 +1547,8 @@ static void Auto_PublishInfo(void)
         info.state = AUTO_INFO_HIDDEN;
     else if (!s->haAutoEnabled)
         info.state = AUTO_INFO_OFF;
+    else if (g_autoPaused)
+        info.state = AUTO_INFO_PAUSED;
     else if (!Auto_Configured() || !g_autoOnline)
         info.state = AUTO_INFO_OFFLINE;
     else if (g_autoNoReading)
@@ -1365,7 +1563,7 @@ static void Auto_PublishInfo(void)
     info.lux = g_autoRawLux;
     /* A change is seen but not applied yet: held for confirmation, or a small
        one waiting for the readings to agree. */
-    info.adjusting = g_autoFilter.pending || g_autoGate.count > 0 || g_autoRampTarget >= 0;
+    info.adjusting = g_autoFilter.pending || g_autoGate.count > 0 || g_autoFading;
     UI_SetAutoInfo(g_hwndPopup, &info);
 }
 
@@ -1408,19 +1606,61 @@ static void Auto_Poll(void)
 
 static void Auto_StopRamp(void)
 {
-    if (g_autoRampTarget < 0)
+    if (!g_autoFading)
         return;
     KillTimer(g_hwndHidden, AUTO_RAMP_TIMER_ID);
-    g_autoRampTarget = -1;
+    g_autoFading = FALSE;
 }
 
-/* One 1% step of a fade. The popup is refreshed only when the fade ends: a
-   refresh per step would make a screen reader speak every percent. */
+/* Monitor i's level for this All Monitors level: under auto brightness its
+   own curve at the current light when it has one, otherwise the master level
+   through its range. */
+static int MonitorLevelFor(int i, int master)
+{
+    const BrightMonitor *mon = &g_monitors.monitors[i];
+    const AmbientCurve *own = Auto_Owns()
+        ? Settings_MonitorCurve(&g_settings, &g_monitors, i, FALSE) : NULL;
+    return AutoLevel_Target(own, master, mon->rangeLo, mon->rangeHi, g_autoLux);
+}
+
+/* Write an All Monitors level, the way every manual change of All Monitors
+   does (hotkeys, wheel, presets, the popup's master slider, lumosctl). Under
+   auto brightness a monitor with its own curve moves by the same distance
+   from where it is, so the difference the user set between monitors stays;
+   the others follow the level through their range. */
+static BOOL ApplyMaster(int level)
+{
+    if (level < 0) level = 0;
+    if (level > 100) level = 100;
+    int from = g_masterTarget;
+    g_masterTarget = level;
+    if (!Auto_Owns() || from < 0)
+        return Monitor_SetAllBrightness(&g_monitors, level);
+    BOOL ok = TRUE;
+    for (int i = 0; i < g_monitors.count; i++) {
+        BrightMonitor *mon = &g_monitors.monitors[i];
+        const AmbientCurve *own = Settings_MonitorCurve(&g_settings, &g_monitors, i, FALSE);
+        /* During an idle dim the monitor shows the idle level, not its own:
+           the move then starts from its curve's level for the light. */
+        int base = g_idleDimmed ? MonitorLevelFor(i, from) : Monitor_GetPercent(mon);
+        int v = (own && own->count > 0)
+              ? AutoLevel_Shift(base, from, level, mon->rangeLo, mon->rangeHi)
+              : BrightMap_Level(level, mon->rangeLo, mon->rangeHi);
+        if (!Monitor_SetBrightness(mon, (DWORD)v) && mon->controllable)
+            ok = FALSE;
+    }
+    return ok;
+}
+
+/* One step of a fade: every level moves by at most 1, and only monitors
+   whose level changes are written. The popup is refreshed only when the fade
+   ends: a refresh per step would make a screen reader speak every percent. */
 static void Auto_RampStep(void)
 {
-    if (g_autoRampTarget < 0)
+    if (!g_autoFading)
         return;   /* a tick queued before the timer was killed */
-    if (g_masterTarget < 0 || !Auto_Owns() || g_idleDimmed) {
+    if (g_masterTarget < 0 || !Auto_Owns() || g_idleDimmed ||
+        g_autoFadeMonitors != g_monitors.count) {
         /* Stopped halfway (Home Assistant went offline): the popup and the
            panel show where the fade stopped, not where it started. */
         Auto_StopRamp();
@@ -1428,20 +1668,47 @@ static void Auto_RampStep(void)
         Auto_PublishInfo();
         return;
     }
-    int from = g_masterTarget;
-    if (from != g_autoRampTarget) {
-        int to = from + (g_autoRampTarget > from ? 1 : -1);
-        g_masterTarget = to;
-        Monitor_StepAllBrightness(&g_monitors, from, to);
+    int prev[AUTOFADE_MAX];
+    for (int k = 0; k < g_autoFade.count; k++)
+        prev[k] = AutoFade_Level(&g_autoFade, k);
+    AutoFade_Next(&g_autoFade);
+    g_masterTarget = AutoFade_Level(&g_autoFade, 0);
+    for (int i = 0; i < g_autoFadeMonitors && i + 1 < g_autoFade.count; i++) {
+        int v = AutoFade_Level(&g_autoFade, i + 1);
+        if (v != prev[i + 1] && g_monitors.monitors[i].controllable)
+            Monitor_SetBrightness(&g_monitors.monitors[i], (DWORD)v);
     }
-    if (g_masterTarget == g_autoRampTarget) {
+    if (AutoFade_Done(&g_autoFade)) {
         Auto_StopRamp();
         UI_RefreshPopup(g_hwndPopup, &g_monitors);
         Auto_PublishInfo();
     }
 }
 
-/* Move the monitors to the curve's level for the current light. force skips
+/* Fade every monitor from where it is to its level for this All Monitors
+   target. A fade in progress just changes course, and a monitor set by its
+   own slider fades from its own level instead of jumping. */
+static void Auto_StartFade(int target)
+{
+    int n = g_monitors.count;
+    int from[AUTOFADE_MAX], to[AUTOFADE_MAX];
+    from[0] = (g_masterTarget >= 0) ? g_masterTarget : target;
+    to[0] = target;
+    for (int i = 0; i < n; i++) {
+        const BrightMonitor *mon = &g_monitors.monitors[i];
+        from[i + 1] = Monitor_GetPercent(mon);
+        to[i + 1] = mon->controllable ? MonitorLevelFor(i, target) : from[i + 1];
+    }
+    AutoFade_Start(&g_autoFade, n + 1, from, to);
+    g_autoFadeMonitors = n;
+    if (!g_autoFading) {
+        g_autoFading = TRUE;
+        SetTimer(g_hwndHidden, AUTO_RAMP_TIMER_ID, AUTO_RAMP_MS, NULL);
+    }
+    Auto_RampStep();   /* the first step at once */
+}
+
+/* Move the monitors to the curves' levels for the current light. force skips
    the gate and the fade, for a restore after a wake or an idle dim, when the
    displays may have reset to full brightness and a fade from there would
    only show the wrong level for longer. */
@@ -1452,31 +1719,49 @@ static void Auto_Apply(BOOL force)
     int target = Ambient_LevelFor(&g_settings.haCurve, g_autoLux);
     if (force)
         Ambient_GateReset(&g_autoGate);
-    if (!Ambient_Decide(&g_autoGate, target))
+    if (!Ambient_Decide(&g_autoGate, target)) {
+        /* The master curve asks for no change, but it can be flat where a
+           monitor's own curve is not (above its last point, for one). Such a
+           monitor still follows the light. Not while a large change waits
+           for confirmation: a point just learned sits at that newer light. */
+        if (g_autoFading || g_masterTarget < 0 || g_autoFilter.pending)
+            return;
+        for (int i = 0; i < g_monitors.count; i++) {
+            const BrightMonitor *mon = &g_monitors.monitors[i];
+            const AmbientCurve *own = Settings_MonitorCurve(&g_settings, &g_monitors, i, FALSE);
+            if (!mon->controllable || !own || own->count == 0)
+                continue;
+            int diff = MonitorLevelFor(i, g_masterTarget) - Monitor_GetPercent(mon);
+            if (diff >= AMBIENT_HYSTERESIS || diff <= -AMBIENT_HYSTERESIS) {
+                DbgLog("auto: %.1f lx, monitor %d follows its own curve", g_autoLux, i);
+                Auto_StartFade(g_masterTarget);
+                Auto_PublishInfo();
+                return;
+            }
+        }
         return;
+    }
     DbgLog("auto: %.1f lx -> %d%%%s", g_autoLux, target, force ? " (at once)" : "");
     if (force || g_masterTarget < 0) {
         Auto_StopRamp();
         g_masterTarget = target;
-        TIMED("auto: SetAllBrightness", Monitor_SetAllBrightness(&g_monitors, target));
+        DWORD t0 = GetTickCount();
+        for (int i = 0; i < g_monitors.count; i++)
+            if (g_monitors.monitors[i].controllable)
+                Monitor_SetBrightness(&g_monitors.monitors[i], (DWORD)MonitorLevelFor(i, target));
+        DbgLog("auto: set every monitor: %lu ms", GetTickCount() - t0);
+        (void)t0;
         UI_RefreshPopup(g_hwndPopup, &g_monitors);
         Auto_PublishInfo();
         return;
     }
-    if (g_autoRampTarget < 0 && g_masterTarget != target) {
-        /* The first step writes every monitor, so one set by its own slider
-           joins the fade instead of jumping when its mapped level next moves.
-           Nothing is written when the level is already right, so a level set
-           on one monitor alone survives a reconfigure. */
-        g_masterTarget += (target > g_masterTarget) ? 1 : -1;
-        Monitor_SetAllBrightness(&g_monitors, g_masterTarget);
-        SetTimer(g_hwndHidden, AUTO_RAMP_TIMER_ID, AUTO_RAMP_MS, NULL);
+    /* Nothing is written when the level is already right, so a level set on
+       one monitor alone survives a reconfigure. */
+    if (!g_autoFading && g_masterTarget == target) {
+        Auto_PublishInfo();
+        return;
     }
-    g_autoRampTarget = target;   /* a fade in progress just changes course */
-    if (g_masterTarget == target) {
-        Auto_StopRamp();
-        UI_RefreshPopup(g_hwndPopup, &g_monitors);
-    }
+    Auto_StartFade(target);
     Auto_PublishInfo();
 }
 
@@ -1518,19 +1803,40 @@ static void Auto_OnReading(AutoReading *r)
 }
 
 /* A manual change while auto brightness owns the level: remember it as the
-   level wanted for the current light. */
-static void Auto_Learn(void)
+   level wanted for the current light. A change of All Monitors (index -1) is
+   a point of the master curve, and a monitor with its own curve, which moved
+   with it, gets its new level as a point too. A change of one monitor is a
+   point of that monitor's own curve, which it gets now if it has none. */
+static void Auto_Learn(int index)
 {
     if (!Auto_Owns() || g_masterTarget < 0)
         return;
     /* While a large change waits for confirmation, the smoothed value is
        still the old light; the user is reacting to the new one. */
-    Ambient_Learn(&g_settings.haCurve, Ambient_LatestLux(&g_autoFilter), g_masterTarget);
+    double lux = Ambient_LatestLux(&g_autoFilter);
+    if (index < 0) {
+        Ambient_Learn(&g_settings.haCurve, lux, g_masterTarget);
+        for (int i = 0; i < g_monitors.count; i++) {
+            BrightMonitor *mon = &g_monitors.monitors[i];
+            AmbientCurve *own = Settings_MonitorCurve(&g_settings, &g_monitors, i, FALSE);
+            if (mon->controllable && own && own->count > 0)
+                Ambient_Learn(own, lux, Monitor_GetPercent(mon));
+        }
+    } else if (index < g_monitors.count && g_monitors.monitors[index].controllable) {
+        BrightMonitor *mon = &g_monitors.monitors[index];
+        AmbientCurve *own = Settings_MonitorCurve(&g_settings, &g_monitors, index, TRUE);
+        if (own) {   /* NULL: the table is full, the monitor keeps following its range */
+            if (own->count == 0)
+                AutoLevel_Seed(&g_settings.haCurve, mon->rangeLo, mon->rangeHi, own);
+            Ambient_Learn(own, lux, Monitor_GetPercent(mon));
+            DbgLog("auto: own curve for monitor %d, %d points", index, own->count);
+        }
+    }
     /* Start the gate from the level the user chose, so the next reading does
        not move it right back. */
     Ambient_GateReset(&g_autoGate);
     Ambient_Decide(&g_autoGate, g_masterTarget);
-    g_autoCurvePoints = g_settings.haCurve.count;
+    g_autoCurvePoints = Settings_LearnedPoints(&g_settings);
     g_autoSavePending = TRUE;
     SetTimer(g_hwndHidden, AUTO_SAVE_TIMER_ID, AUTO_SAVE_DELAY_MS, NULL);
     Auto_PublishInfo();
@@ -1539,8 +1845,9 @@ static void Auto_Learn(void)
 /* Start, restart or stop polling after the settings changed. */
 static void Auto_Configure(void)
 {
+    g_autoPaused = Auto_PauseWanted();
     g_autoWasEnabled = g_settings.haAutoEnabled;
-    g_autoCurvePoints = g_settings.haCurve.count;
+    g_autoCurvePoints = Settings_LearnedPoints(&g_settings);
     g_autoGen++;
     g_autoBusy = FALSE;   /* a worker still running reports with the old generation */
     g_autoFailures = 0;
@@ -1564,6 +1871,17 @@ static void Auto_Configure(void)
         Schedule_ApplyNow();
     }
     Auto_PublishInfo();
+}
+
+/* The displays or the settings changed: start or end the pause. Returns
+   TRUE when it did, which also reconfigured auto brightness. */
+static BOOL Auto_UpdatePause(void)
+{
+    if (Auto_PauseWanted() == g_autoPaused)
+        return FALSE;
+    DbgLog("auto: %s", g_autoPaused ? "displays docked, pause ends" : "built-in display only, paused");
+    Auto_Configure();
+    return TRUE;
 }
 
 static void SetAutoEnabled(BOOL on)
@@ -1641,10 +1959,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
 
     case WM_APP_WHEEL: {
-        int notches = g_wheelPending;
-        g_wheelPending = 0;
+        int notches = (int)InterlockedExchange(&g_wheelPending, 0);
         if (notches != 0)
-            StepWithOsd(notches * g_settings.step);
+            WheelStep(notches);
         return 0;
     }
 
@@ -1684,7 +2001,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             Auto_Configure();
             break;
         case IDM_SETTINGS:
-            UI_ShowSettings(hwnd, &g_settings);
+            UI_ShowSettings(hwnd, &g_settings, &g_monitors);
             break;
         case IDM_SETTINGS_SAVED: {
             /* The window already wrote the edited values into g_settings.
@@ -1692,14 +2009,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (Settings_GetAutostart() != g_settings.autostart)
                 Settings_SetAutostart(g_settings.autostart);
             Settings_Save(&g_settings);
+            ConfigureMouseHook();         /* the tray wheel may have been set to Off or back */
+            Auto_UpdatePause();           /* the pause switch changed, or auto brightness did */
             if (!g_settings.idleDimEnabled)
                 Idle_Restore();           /* undo an active dim right away */
             LayoutConfigure();
             /* Auto brightness switched on or off, or its learned curve reset. */
             if (g_settings.haAutoEnabled != g_autoWasEnabled) {
                 Auto_Configure();
-            } else if (g_settings.haCurve.count != g_autoCurvePoints) {
-                g_autoCurvePoints = g_settings.haCurve.count;
+            } else if (Settings_LearnedPoints(&g_settings) != g_autoCurvePoints) {
+                g_autoCurvePoints = Settings_LearnedPoints(&g_settings);
                 Auto_Apply(TRUE);
                 Auto_PublishInfo();   /* the panel shows the curve even if the level stayed */
             }
@@ -1900,6 +2219,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         if (fresh) {
             unsigned recovered;
+            /* The fade holds levels by monitor index, which the new list may
+               not keep; it starts again below, from the new list. */
+            BOOL wasFading = g_autoFading;
+            int fadeTarget = g_autoFade.count > 0 ? g_autoFade.to[0] : -1;
+            Auto_StopRamp();
             int waiting = Monitor_TrackUnanswered(fresh, &g_monitors, &recovered);
 
             /* Release the handles we are replacing, except any the fresh list
@@ -1918,17 +2242,23 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             waiting = MarkKnownUnanswered(&g_monitors);
             Settings_ApplyRanges(&g_settings, &g_monitors);
             g_hwndPopup = UI_CreatePopup(g_hInst, &g_monitors);
+            Auto_UpdatePause();   /* docked or undocked: before the restore below */
+            BOOL refade = wasFading && fadeTarget >= 0 && Auto_Owns();
             /* g_idleDimmed is included so a monitor plugged in during an idle
                stretch gets the idle level too, instead of staying bright. */
             if (g_reapplyOnRescan || g_idleDimmed) {
                 g_reapplyOnRescan = FALSE;
                 /* restore our level after wake/unlock/display-on */
-                TIMED("rescan done: ReapplyBrightness", ReapplyBrightness());
-            } else if (recovered) {
-                /* A monitor that answers again missed the restore that ran
-                   without it. Only that monitor gets the level, so a level the
-                   user set on another monitor alone is left as it is. */
-                ApplyMasterTo(recovered);
+                TIMED("rescan done: ReapplyBrightness", ReapplyBrightness(FALSE));
+            } else {
+                if (recovered) {
+                    /* A monitor that answers again missed the restore that ran
+                       without it. Only that monitor gets the level, so a level the
+                       user set on another monitor alone is left as it is. */
+                    ApplyMasterTo(recovered);
+                }
+                if (refade)
+                    Auto_StartFade(fadeTarget);   /* the fade goes on with the new list */
             }
 
             if (waiting > 0) {

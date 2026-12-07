@@ -13,7 +13,12 @@ enum { SET_SECTION = 0, SET_TOGGLE, SET_NUMBER, SET_HOTKEY, SET_ACTION };
 
 /* What a SET_ACTION row does when it is clicked or activated. */
 enum { SET_ACT_HASS = 1, SET_ACT_RESET_CURVE };
-enum { SET_UNIT_PLAIN = 0, SET_UNIT_PERCENT, SET_UNIT_MINUTES };
+/* SET_UNIT_CHOICE: the value is an index into the row's choices, shown as
+   text in a wider control; [-] and [+] walk the list. */
+enum { SET_UNIT_PLAIN = 0, SET_UNIT_PERCENT, SET_UNIT_MINUTES, SET_UNIT_CHOICE };
+
+#define SET_CHOICE_MAX  (MAX_MONITORS + 3)            /* Off, All Monitors, the monitors, one not connected */
+#define SET_CHOICE_TEXT (MONITOR_KEY_MAX + 20)        /* a monitor key plus " (not connected)" */
 
 /* Hit kinds returned by SetHitTest. */
 enum { SETHIT_NONE = 0, SETHIT_MINUS, SETHIT_PLUS, SETHIT_TOGGLE, SETHIT_HOTKEY, SETHIT_ROW, SETHIT_ACTION };
@@ -28,6 +33,7 @@ typedef struct {
     int    step;      /* SET_NUMBER increment (minutes scale instead, see SetStepFor) */
     int    unit;
     int    action;    /* SET_ACTION: a SET_ACT_* value */
+    const WCHAR (*choices)[SET_CHOICE_TEXT];   /* SET_UNIT_CHOICE: one text per value */
     BOOL   divider;   /* SET_SECTION: a line above it, for every section but the first */
     int    when;      /* SET_WHEN_*: when the row can be changed */
 } SetRow;
@@ -55,8 +61,15 @@ typedef struct {
     int   presetValues[MAX_PRESETS];
     int   presetCount;
     BOOL  haAutoEnabled;
+    BOOL  haPauseUndocked;
     BOOL  haResetCurve;            /* forget the learned points on Save */
     Hotkey hotkeys[HOTKEY_COUNT];
+    /* Tray icon wheel: choice 0 is Off, 1 is All Monitors, then one monitor
+       each, keyed as in config.ini. */
+    int    wheelChoice;
+    int    wheelChoiceCount;
+    WCHAR  wheelChoices[SET_CHOICE_MAX][SET_CHOICE_TEXT];
+    WCHAR  wheelKeys[SET_CHOICE_MAX][MONITOR_KEY_MAX];
 
     SetRow rows[MAX_SET_ROWS];
     int    rowCount;
@@ -127,6 +140,14 @@ static void SetAddNumber(SetEditData *d, const WCHAR *label, int *val,
     r->unit = unit;
 }
 
+static void SetAddChoice(SetEditData *d, const WCHAR *label, int *val,
+                         const WCHAR (*choices)[SET_CHOICE_TEXT], int count)
+{
+    SetAddNumber(d, label, val, 0, count - 1, 1, SET_UNIT_CHOICE);
+    if (d->rowCount > 0 && d->rows[d->rowCount - 1].ival == val)
+        d->rows[d->rowCount - 1].choices = choices;
+}
+
 static void SetAddHotkey(SetEditData *d, const WCHAR *label, Hotkey *val)
 {
     SetRow *r = SetAddRow(d, SET_HOTKEY, label);
@@ -145,6 +166,8 @@ static void BuildSettingsRows(SetEditData *d)
 
     SetAddRow(d, SET_SECTION, L"GENERAL");
     SetAddNumber(d, L"Brightness step", &d->step, 1, 50, 1, SET_UNIT_PERCENT);
+    SetAddChoice(d, L"Tray icon wheel", &d->wheelChoice,
+                 (const WCHAR (*)[SET_CHOICE_TEXT])d->wheelChoices, d->wheelChoiceCount);
     SetAddToggle(d, L"Start with Windows", &d->autostart);
 
     SetAddRow(d, SET_SECTION, L"HOTKEYS");
@@ -168,6 +191,7 @@ static void BuildSettingsRows(SetEditData *d)
     SetAddRow(d, SET_SECTION, L"HOME ASSISTANT");
     SetAddAction(d, L"Configure", SET_ACT_HASS);
     SetAddToggle(d, L"Auto brightness", &d->haAutoEnabled);
+    SetAddToggle(d, L"Pause when undocked", &d->haPauseUndocked);
     SetAddAction(d, L"Learned curve", SET_ACT_RESET_CURVE);
 
     if (d->presetCount > 0) {
@@ -273,12 +297,16 @@ static BOOL SetScrollbarRects(SetEditData *d, RECT *track, RECT *thumb)
     return TRUE;
 }
 
-/* Number controls sit on the right edge: [-] value [+] */
-static void SetControlRects(int top, RECT *rcMinus, RECT *rcValue, RECT *rcPlus)
+/* Number controls sit on the right edge: [-] value [+]. A choice row has a
+   wider value, because it holds a monitor name. */
+#define SET_CHOICE_VALUE_W 140
+
+static void SetControlRects(const SetRow *r, int top, RECT *rcMinus, RECT *rcValue, RECT *rcPlus)
 {
     int t = top + 4, b = top + SET_ROW_H - 4;
-    rcMinus->left = SET_WIDTH - 116; rcMinus->right = SET_WIDTH - 92;
-    rcValue->left = SET_WIDTH - 90;  rcValue->right = SET_WIDTH - 44;
+    int extra = (r->unit == SET_UNIT_CHOICE) ? SET_CHOICE_VALUE_W - 46 : 0;
+    rcMinus->left = SET_WIDTH - 116 - extra; rcMinus->right = SET_WIDTH - 92 - extra;
+    rcValue->left = SET_WIDTH - 90 - extra;  rcValue->right = SET_WIDTH - 44;
     rcPlus->left  = SET_WIDTH - 40;  rcPlus->right  = SET_WIDTH - 16;
     rcMinus->top = rcValue->top = rcPlus->top = t;
     rcMinus->bottom = rcValue->bottom = rcPlus->bottom = b;
@@ -289,7 +317,7 @@ static void SetControlRects(int top, RECT *rcMinus, RECT *rcValue, RECT *rcPlus)
 static BOOL SetOverNumberControl(SetEditData *d, int row, int x, int y)
 {
     RECT rcMinus, rcValue, rcPlus;
-    SetControlRects(SetRowTop(d, row), &rcMinus, &rcValue, &rcPlus);
+    SetControlRects(&d->rows[row], SetRowTop(d, row), &rcMinus, &rcValue, &rcPlus);
     return x >= rcMinus.left && x <= rcPlus.right && y >= rcMinus.top && y < rcMinus.bottom;
 }
 
@@ -346,10 +374,20 @@ static void SetActionText(SetEditData *d, SetRow *r, WCHAR *buf, int cch)
                                       : L"Not set up", cch);
     } else if (d->haResetCurve) {
         lstrcpynW(buf, L"Reset on Save", cch);
-    } else if (s->haCurve.count == 0) {
+    } else if (Settings_LearnedPoints(s) == 0) {
         lstrcpynW(buf, L"Default", cch);
     } else {
-        _snwprintf(buf, cch - 1, L"%d points, click to reset", s->haCurve.count);
+        /* The points the user set on All Monitors; a monitor's own curve
+           starts as a copy of the master curve, so its points are not counted. */
+        int monitors = 0;
+        for (int e = 0; e < s->monCurveCount; e++)
+            if (s->monCurves[e].count > 0)
+                monitors++;
+        if (monitors == 0)
+            _snwprintf(buf, cch - 1, L"%d points, click to reset", s->haCurve.count);
+        else
+            _snwprintf(buf, cch - 1, L"%d points, %d %s, click to reset", s->haCurve.count,
+                       monitors, monitors == 1 ? L"monitor" : L"monitors");
         buf[cch - 1] = L'\0';
     }
 }
@@ -387,7 +425,7 @@ static int SetHitTest(SetEditData *d, int x, int y, int *outHit)
                 return i;
             }
             RECT rcMinus, rcValue, rcPlus;
-            SetControlRects(top, &rcMinus, &rcValue, &rcPlus);
+            SetControlRects(r, top, &rcMinus, &rcValue, &rcPlus);
             if (x >= rcMinus.left && x <= rcMinus.right)     *outHit = SETHIT_MINUS;
             else if (x >= rcPlus.left && x <= rcPlus.right)   *outHit = SETHIT_PLUS;
             else                                             *outHit = SETHIT_ROW;
@@ -403,6 +441,10 @@ static int SetHitTest(SetEditData *d, int x, int y, int *outHit)
 static void SetNumberText(SetRow *r, BOOL spoken, WCHAR *buf, int cch)
 {
     int v = r->ival ? *r->ival : 0;
+    if (r->unit == SET_UNIT_CHOICE) {
+        lstrcpynW(buf, (r->choices && v >= r->lo && v <= r->hi) ? r->choices[v] : L"", cch);
+        return;
+    }
     if (r->unit == SET_UNIT_MINUTES)
         _snwprintf(buf, cch - 1, spoken ? (v == 1 ? L"%d minute" : L"%d minutes") : L"%dm", v);
     else if (r->unit == SET_UNIT_PERCENT)
@@ -506,7 +548,8 @@ static void RenderSettings(HWND hwnd, SetEditData *d)
         }
 
         BOOL enabled = SetRowEnabled(d, r);
-        int labelRight = (r->kind == SET_HOTKEY) ? w - 184 : (r->kind == SET_ACTION) ? w - 196 : w - 124;
+        int labelRight = (r->kind == SET_HOTKEY) ? w - 184 : (r->kind == SET_ACTION) ? w - 196 :
+                         (r->unit == SET_UNIT_CHOICE) ? w - 124 - (SET_CHOICE_VALUE_W - 46) : w - 124;
         RECT rcLabel = { 16, y, labelRight, y + SET_ROW_H };
         SelectObject(dc, hFont);
         SetTextColor(dc, HexToColorRef(enabled ? CLR_TEXT : CLR_SUBTEXT));
@@ -577,7 +620,7 @@ static void RenderSettings(HWND hwnd, SetEditData *d)
             DrawTextW(dc, text, -1, &rcH, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
             RECT rcMinus, rcValue, rcPlus;
-            SetControlRects(y, &rcMinus, &rcValue, &rcPlus);
+            SetControlRects(r, y, &rcMinus, &rcValue, &rcPlus);
 
             HBRUSH btn = CreateSolidBrush(HexToColorRef(CLR_TRACK));
             HBRUSH ob = (HBRUSH)SelectObject(dc, btn);
@@ -591,11 +634,13 @@ static void RenderSettings(HWND hwnd, SetEditData *d)
             DrawTextW(dc, L"\x2013", -1, &rcMinus, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             DrawTextW(dc, L"+", -1, &rcPlus, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            WCHAR val[32];
-            SetNumberText(r, FALSE, val, 32);
+            WCHAR val[SET_CHOICE_TEXT];
+            SetNumberText(r, FALSE, val, SET_CHOICE_TEXT);
             SelectObject(dc, hFont);
             SetTextColor(dc, HexToColorRef(CLR_ACCENT));
-            DrawTextW(dc, val, -1, &rcValue, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            /* Monitor names can be long and may hold "&". */
+            DrawTextW(dc, val, -1, &rcValue,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
 
         if (d->focusVisible && i == d->focusRow) {
@@ -940,13 +985,25 @@ static void SetCommit(SetEditData *d)
     s->idleDimPercent  = d->idleDimPercent;
     s->idleDimMinutes  = d->idleDimMinutes;
     s->restoreWindows  = d->restoreWindows;
+    if (d->wheelChoice == 0) {
+        s->wheelMode = WHEEL_OFF;
+    } else if (d->wheelChoice == 1) {
+        s->wheelMode = WHEEL_ALL;
+    } else if (d->wheelChoice < d->wheelChoiceCount) {
+        s->wheelMode = WHEEL_MONITOR;
+        lstrcpynW(s->wheelMonitor, d->wheelKeys[d->wheelChoice], MONITOR_KEY_MAX);
+    }
     for (int i = 0; i < d->presetCount && i < s->presetCount; i++)
         s->presets[i].brightness = (DWORD)d->presetValues[i];
     for (int i = 0; i < HOTKEY_COUNT; i++)
         s->hotkeys[i] = d->hotkeys[i];
     s->haAutoEnabled = d->haAutoEnabled;
-    if (d->haResetCurve)
+    s->haPauseUndocked = d->haPauseUndocked;
+    if (d->haResetCurve) {
         s->haCurve.count = 0;   /* back to the default curve */
+        for (int e = 0; e < s->monCurveCount; e++)
+            s->monCurves[e].count = 0;   /* every monitor follows it again */
+    }
 }
 
 static int SetRowOfHotkey(SetEditData *d, int action)
@@ -1000,7 +1057,7 @@ static void SetRunAction(HWND hwnd, SetEditData *d, int row)
     if (r->action == SET_ACT_HASS) {
         /* Owned by this window, so this window stays open behind it. */
         UI_ShowHomeAssistant(hwnd, d->settings, d->owner);
-    } else if (r->action == SET_ACT_RESET_CURVE && d->settings->haCurve.count > 0) {
+    } else if (r->action == SET_ACT_RESET_CURVE && Settings_LearnedPoints(d->settings) > 0) {
         d->haResetCurve = !d->haResetCurve;
         SetRowChanged(hwnd, d, row);
     }
@@ -1308,7 +1365,38 @@ static LRESULT CALLBACK SetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void UI_ShowSettings(HWND hwndOwner, Settings *s)
+/* The tray wheel choices: Off, All Monitors, every monitor that can be set
+   or is expected to answer again, and the saved monitor when it is not
+   connected, so that opening and saving Settings does not lose it. */
+static void SetBuildWheelChoices(SetEditData *d, const Settings *s, const MonitorList *ml)
+{
+    int n = 0;
+    lstrcpynW(d->wheelChoices[n++], L"Off", SET_CHOICE_TEXT);
+    lstrcpynW(d->wheelChoices[n++], L"All Monitors", SET_CHOICE_TEXT);
+    d->wheelChoice = (s->wheelMode == WHEEL_OFF) ? 0 : 1;
+    BOOL savedFound = FALSE;
+    for (int i = 0; ml && i < ml->count && n < SET_CHOICE_MAX - 1; i++) {
+        const BrightMonitor *mon = &ml->monitors[i];
+        if (!mon->controllable && !mon->awaitingAnswer)
+            continue;
+        Settings_MonitorKey(ml, i, d->wheelKeys[n], MONITOR_KEY_MAX);
+        lstrcpynW(d->wheelChoices[n], d->wheelKeys[n], SET_CHOICE_TEXT);
+        if (s->wheelMode == WHEEL_MONITOR && wcscmp(d->wheelKeys[n], s->wheelMonitor) == 0) {
+            d->wheelChoice = n;
+            savedFound = TRUE;
+        }
+        n++;
+    }
+    if (s->wheelMode == WHEEL_MONITOR && !savedFound) {
+        lstrcpynW(d->wheelKeys[n], s->wheelMonitor, MONITOR_KEY_MAX);
+        _snwprintf(d->wheelChoices[n], SET_CHOICE_TEXT - 1, L"%s (not connected)", s->wheelMonitor);
+        d->wheelChoices[n][SET_CHOICE_TEXT - 1] = L'\0';
+        d->wheelChoice = n++;
+    }
+    d->wheelChoiceCount = n;
+}
+
+void UI_ShowSettings(HWND hwndOwner, Settings *s, const MonitorList *monitors)
 {
     if (g_setHwnd && IsWindow(g_setHwnd)) {
         DestroyWindow(g_setHwnd);
@@ -1334,6 +1422,8 @@ void UI_ShowSettings(HWND hwndOwner, Settings *s)
     for (int i = 0; i < HOTKEY_COUNT; i++)
         g_set.hotkeys[i] = s->hotkeys[i];
     g_set.haAutoEnabled = s->haAutoEnabled;
+    g_set.haPauseUndocked = s->haPauseUndocked;
+    SetBuildWheelChoices(&g_set, s, monitors);
     BuildSettingsRows(&g_set);
     g_set.focusRow = SetStepFocus(&g_set, SET_SAVE(&g_set), 1);   /* first editable row */
     if (g_hotkeyHost && g_hotkeyHost->firstFailed() >= 0) {

@@ -77,6 +77,13 @@ void UI_SetManualChangeCallback(ManualChangeCallback cb)
     g_manualChangeCb = cb;
 }
 
+static MasterApply g_masterApply = NULL;
+
+void UI_SetMasterApply(MasterApply apply)
+{
+    g_masterApply = apply;
+}
+
 /* ---- Range control layout ----
    Under each monitor's slider, the two ends of its range side by side:
    [-] Min 25% [+] on the left and [-] Max 100% [+] on the right. */
@@ -156,7 +163,8 @@ static int AutoPanelHeight(void)
 {
     if (g_autoInfo.state == AUTO_INFO_HIDDEN)
         return 0;
-    return AUTO_LINE_H + (g_autoInfo.state == AUTO_INFO_OFF ? 0 : AUTO_CHART_H);
+    BOOL noChart = (g_autoInfo.state == AUTO_INFO_OFF || g_autoInfo.state == AUTO_INFO_PAUSED);
+    return AUTO_LINE_H + (noChart ? 0 : AUTO_CHART_H);
 }
 
 static int GetPopupHeight(PopupData *pd)
@@ -182,6 +190,10 @@ static void AutoStatusText(WCHAR *left, WCHAR *right, int cch)
     case AUTO_INFO_OFFLINE:
         lstrcpynW(left, L"Home Assistant offline", cch);
         lstrcpynW(right, L"schedule active", cch);
+        return;
+    case AUTO_INFO_PAUSED:
+        lstrcpynW(left, L"Auto brightness paused", cch);
+        lstrcpynW(right, L"built-in display only", cch);
         return;
     default:
         break;
@@ -238,7 +250,7 @@ static void DrawAutoPanel(HDC dc, PopupData *pd, int w, HFONT font, HFONT fontSm
     SetTextColor(dc, HexToColorRef(CLR_SUBTEXT));
     DrawTextW(dc, right, -1, &rcRight, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    if (g_autoInfo.state == AUTO_INFO_OFF)
+    if (g_autoInfo.state == AUTO_INFO_OFF || g_autoInfo.state == AUTO_INFO_PAUSED)
         return;
 
     /* Chart: the curve, the learned points, and the reading now. */
@@ -320,6 +332,9 @@ static void AutoSpokenText(WCHAR *out, int cch)
         break;
     case AUTO_INFO_OFFLINE:
         _snwprintf(out, cch - 1, L"Auto brightness: Home Assistant offline, the schedule is active");
+        break;
+    case AUTO_INFO_PAUSED:
+        _snwprintf(out, cch - 1, L"Auto brightness paused, only the built-in display is connected");
         break;
     case AUTO_INFO_CONNECTING:
         _snwprintf(out, cch - 1, L"Auto brightness, %s, connecting", a->place);
@@ -665,12 +680,15 @@ static void ApplySliderValue(PopupData *pd, int row, int percent)
 
     if (isMaster) {
         pd->masterPercent = percent;
-        Monitor_SetAllBrightness(ml, percent);
+        if (g_masterApply)
+            g_masterApply(percent);
+        else
+            Monitor_SetAllBrightness(ml, percent);
     } else {
         Monitor_SetBrightness(&ml->monitors[row], (DWORD)percent);
     }
 
-    if (g_manualChangeCb) g_manualChangeCb(isMaster ? percent : -1);
+    if (g_manualChangeCb) g_manualChangeCb(isMaster ? percent : -1, isMaster ? -1 : row);
 }
 
 /* ---- Keyboard ---- */

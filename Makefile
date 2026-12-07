@@ -50,8 +50,12 @@ $(BUILD)/lumosctl.exe: $(CTL_SRC) $(HEADERS) | $(BUILD)
 
 debug: $(BUILD)/lumos-debug.exe
 
+# A module that builds on other Win32-free modules names them here.
+TEST_EXTRA_autolevel := src/ambient.c src/brightmap.c
+$(BUILD)/test_autolevel: $(TEST_EXTRA_autolevel)
+
 $(BUILD)/test_%: tests/test_%.c src/%.c src/%.h | $(BUILD)
-	$(CC) -Wall -O2 -Isrc src/$*.c $< -o $@ -lm
+	$(CC) -Wall -O2 -Isrc src/$*.c $(TEST_EXTRA_$*) $< -o $@ -lm
 
 test: $(addprefix $(BUILD)/test_,$(TESTS))
 	@for t in $(TESTS); do ./$(BUILD)/test_$$t || exit 1; done

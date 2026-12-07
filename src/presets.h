@@ -15,6 +15,13 @@
 #define MAX_RANGES  32
 #define MAX_PRESET_NAME 64
 
+/* A monitor's key in config.ini: its name, plus " #2" for a second monitor
+   with the same name (see Settings_MonitorKey). */
+#define MONITOR_KEY_MAX 136
+
+/* What the mouse wheel over the tray icon changes (issue #7). */
+typedef enum { WHEEL_ALL = 0, WHEEL_OFF, WHEEL_MONITOR } WheelMode;
+
 typedef struct {
     WCHAR name[MAX_PRESET_NAME];
     DWORD brightness; /* 0-100 */
@@ -26,11 +33,13 @@ typedef struct {
     int    presetCount;
     int    step;       /* brightness step for hotkeys and mouse wheel (default 5) */
     BOOL   autostart;
+    WheelMode wheelMode;                      /* [Settings] TrayWheel */
+    WCHAR  wheelMonitor[MONITOR_KEY_MAX];     /* [Settings] TrayWheelMonitor, for WHEEL_MONITOR */
     /* Per-monitor ranges from [Ranges], keyed by monitor name (a second
        monitor with the same name gets " #2", and so on). rangeNewLo/Hi is the
        range a monitor without an entry starts with. */
     int    rangeCount;
-    WCHAR  rangeNames[MAX_RANGES][136];
+    WCHAR  rangeNames[MAX_RANGES][MONITOR_KEY_MAX];
     int    rangeLo[MAX_RANGES];
     int    rangeHi[MAX_RANGES];
     int    rangeNewLo, rangeNewHi;
@@ -50,7 +59,16 @@ typedef struct {
     WCHAR         haSensor[HASS_ENTITY_MAX];   /* entity_id, empty for none */
     WCHAR         haSensorLabel[200];          /* "Living Room: FP2 Light Level", for display */
     BOOL          haAutoEnabled;
+    /* Auto brightness and the schedule stop while the built-in display is the
+       only one, so a laptop away from its dock is left to Windows (issue #8). */
+    BOOL          haPauseUndocked;
     AmbientCurve  haCurve;
+    /* Curves of monitors the user set by themselves under auto brightness,
+       from [AutoCurves] ("Name=lux:level,..."), keyed like the ranges and
+       kept for monitors that are not connected (issue #6, autolevel.h). */
+    int           monCurveCount;
+    WCHAR         monCurveNames[MAX_RANGES][MONITOR_KEY_MAX];
+    AmbientCurve  monCurves[MAX_RANGES];
 } Settings;
 
 /* Initialize settings path and load from INI */
@@ -76,6 +94,22 @@ void Settings_ApplyRanges(Settings *s, MonitorList *ml);
 /* Copy the monitors' ranges into the settings for saving. Entries of monitors
    that are not connected are kept. */
 void Settings_StoreRanges(Settings *s, const MonitorList *ml);
+
+/* The config.ini key of monitor i: its name, plus " #2", " #3" for further
+   monitors with the same name. */
+void Settings_MonitorKey(const MonitorList *ml, int i, WCHAR *key, int cch);
+
+/* The index of the monitor whose key is *key, or -1 when none is connected. */
+int Settings_FindMonitor(const MonitorList *ml, const WCHAR *key);
+
+/* The own auto brightness curve of monitor i, or NULL when it has none. With
+   create, a monitor without one gets an empty entry (count 0) to fill; NULL
+   then means the table is full. */
+AmbientCurve *Settings_MonitorCurve(Settings *s, const MonitorList *ml, int i, BOOL create);
+
+/* Learned points of the master curve and of every monitor curve, as the
+   Settings window shows them. */
+int Settings_LearnedPoints(const Settings *s);
 
 /* TRUE when monitor i of *ml has a saved range, which only a monitor that
    answered once gets: it is worth waiting for when it does not answer now. */

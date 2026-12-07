@@ -47,6 +47,7 @@ void Settings_CreateDefaults(Settings *s)
     WritePrivateProfileStringW(L"Presets", L"Presentation", L"100", s->iniPath);
     WritePrivateProfileStringW(L"Settings", L"Step", L"5", s->iniPath);
     WritePrivateProfileStringW(L"Settings", L"Autostart", L"0", s->iniPath);
+    WritePrivateProfileStringW(L"Settings", L"TrayWheel", L"All", s->iniPath);
     WritePrivateProfileStringW(L"Settings", L"IdleDimEnabled", L"0", s->iniPath);
     WritePrivateProfileStringW(L"Settings", L"IdleDimPercent", L"5", s->iniPath);
     WritePrivateProfileStringW(L"Settings", L"IdleDimMinutes", L"5", s->iniPath);
@@ -100,8 +101,8 @@ static void LoadRanges(Settings *s)
             continue;
         BrightMap_Normalize(&lo, &hi);
         int i = s->rangeCount++;
-        wcsncpy(s->rangeNames[i], key, 135);
-        s->rangeNames[i][135] = L'\0';
+        wcsncpy(s->rangeNames[i], key, MONITOR_KEY_MAX - 1);
+        s->rangeNames[i][MONITOR_KEY_MAX - 1] = L'\0';
         s->rangeLo[i] = lo;
         s->rangeHi[i] = hi;
     }
@@ -116,8 +117,8 @@ static void LoadRanges(Settings *s)
     len = GetPrivateProfileStringW(L"Deltas", NULL, L"", buf, 4096, s->iniPath);
     for (WCHAR *key = buf; len > 0 && *key && n < MAX_RANGES; key += wcslen(key) + 1) {
         GetPrivateProfileStringW(L"Deltas", key, L"0", val, 32, s->iniPath);
-        wcsncpy(s->rangeNames[n], key, 135);
-        s->rangeNames[n][135] = L'\0';
+        wcsncpy(s->rangeNames[n], key, MONITOR_KEY_MAX - 1);
+        s->rangeNames[n][MONITOR_KEY_MAX - 1] = L'\0';
         offsets[n++] = (int)wcstol(val, NULL, 10);
     }
     if (n == 0)
@@ -147,6 +148,7 @@ static void LoadHomeAssistant(Settings *s)
     GetPrivateProfileStringW(sec, L"Sensor", L"", s->haSensor, HASS_ENTITY_MAX, s->iniPath);
     GetPrivateProfileStringW(sec, L"SensorLabel", L"", s->haSensorLabel, 200, s->iniPath);
     s->haAutoEnabled = (BOOL)GetPrivateProfileIntW(sec, L"AutoBrightness", 0, s->iniPath);
+    s->haPauseUndocked = (BOOL)GetPrivateProfileIntW(sec, L"PauseWhenUndocked", 0, s->iniPath);
     GetPrivateProfileStringW(sec, L"Curve", L"", buf, 256, s->iniPath);
     char curve[512];
     if (!WideCharToMultiByte(CP_UTF8, 0, buf, -1, curve, sizeof curve, NULL, NULL))
@@ -168,11 +170,49 @@ static void SaveHomeAssistant(Settings *s)
     WritePrivateProfileStringW(sec, L"Sensor", s->haSensor, s->iniPath);
     WritePrivateProfileStringW(sec, L"SensorLabel", s->haSensorLabel, s->iniPath);
     WritePrivateProfileStringW(sec, L"AutoBrightness", s->haAutoEnabled ? L"1" : L"0", s->iniPath);
+    WritePrivateProfileStringW(sec, L"PauseWhenUndocked", s->haPauseUndocked ? L"1" : L"0", s->iniPath);
     char curve[256];
     if (Ambient_Format(&s->haCurve, curve, sizeof curve) < 0)
         curve[0] = '\0';
     MultiByteToWideChar(CP_UTF8, 0, curve, -1, buf, 256);
     WritePrivateProfileStringW(sec, L"Curve", buf, s->iniPath);
+}
+
+/* [AutoCurves]: one line per monitor with its own curve, in the form of
+   [HomeAssistant] Curve. An unreadable line is dropped. */
+static void LoadMonitorCurves(Settings *s)
+{
+    WCHAR keys[4096], val[256];
+    char curve[512];
+    s->monCurveCount = 0;
+    DWORD len = GetPrivateProfileStringW(L"AutoCurves", NULL, L"", keys, 4096, s->iniPath);
+    for (WCHAR *key = keys; len > 0 && *key && s->monCurveCount < MAX_RANGES;
+         key += wcslen(key) + 1) {
+        GetPrivateProfileStringW(L"AutoCurves", key, L"", val, 256, s->iniPath);
+        if (!WideCharToMultiByte(CP_UTF8, 0, val, -1, curve, sizeof curve, NULL, NULL))
+            continue;
+        curve[sizeof curve - 1] = '\0';
+        int i = s->monCurveCount;
+        if (Ambient_Parse(curve, &s->monCurves[i]) <= 0)
+            continue;
+        wcsncpy(s->monCurveNames[i], key, MONITOR_KEY_MAX - 1);
+        s->monCurveNames[i][MONITOR_KEY_MAX - 1] = L'\0';
+        s->monCurveCount++;
+    }
+}
+
+static void SaveMonitorCurves(Settings *s)
+{
+    WCHAR val[256];
+    char curve[256];
+    WritePrivateProfileSectionW(L"AutoCurves", L"", s->iniPath);
+    for (int i = 0; i < s->monCurveCount; i++) {
+        if (s->monCurves[i].count == 0 ||
+            Ambient_Format(&s->monCurves[i], curve, sizeof curve) < 0)
+            continue;
+        MultiByteToWideChar(CP_UTF8, 0, curve, -1, val, 256);
+        WritePrivateProfileStringW(L"AutoCurves", s->monCurveNames[i], val, s->iniPath);
+    }
 }
 
 void Settings_Load(Settings *s)
@@ -204,6 +244,19 @@ void Settings_Load(Settings *s)
     if (s->step > 50) s->step = 50;
 
     s->autostart = (BOOL)GetPrivateProfileIntW(L"Settings", L"Autostart", 0, s->iniPath);
+
+    /* Tray icon wheel: "All" (also a missing or unknown value), "Off", or
+       "Monitor" with the monitor's key in TrayWheelMonitor. */
+    WCHAR wheel[16];
+    GetPrivateProfileStringW(L"Settings", L"TrayWheel", L"All", wheel, 16, s->iniPath);
+    GetPrivateProfileStringW(L"Settings", L"TrayWheelMonitor", L"", s->wheelMonitor,
+                             MONITOR_KEY_MAX, s->iniPath);
+    if (lstrcmpiW(wheel, L"Off") == 0)
+        s->wheelMode = WHEEL_OFF;
+    else if (lstrcmpiW(wheel, L"Monitor") == 0 && s->wheelMonitor[0])
+        s->wheelMode = WHEEL_MONITOR;
+    else
+        s->wheelMode = WHEEL_ALL;
 
     /* Idle auto-dim */
     s->idleDimEnabled = (BOOL)GetPrivateProfileIntW(L"Settings", L"IdleDimEnabled", 0, s->iniPath);
@@ -244,6 +297,7 @@ void Settings_Load(Settings *s)
 
     LoadRanges(s);
     LoadHomeAssistant(s);
+    LoadMonitorCurves(s);
 
     /* Load schedule enabled flag */
     s->scheduleEnabled = (BOOL)GetPrivateProfileIntW(L"Settings", L"ScheduleEnabled", 0, s->iniPath);
@@ -292,6 +346,12 @@ void Settings_Save(Settings *s)
     wsprintfW(val, L"%d", s->autostart ? 1 : 0);
     WritePrivateProfileStringW(L"Settings", L"Autostart", val, s->iniPath);
 
+    WritePrivateProfileStringW(L"Settings", L"TrayWheel",
+                               s->wheelMode == WHEEL_OFF ? L"Off" :
+                               s->wheelMode == WHEEL_MONITOR ? L"Monitor" : L"All", s->iniPath);
+    WritePrivateProfileStringW(L"Settings", L"TrayWheelMonitor",
+                               s->wheelMode == WHEEL_MONITOR ? s->wheelMonitor : L"", s->iniPath);
+
     WritePrivateProfileStringW(L"Settings", L"IdleDimEnabled",
                                s->idleDimEnabled ? L"1" : L"0", s->iniPath);
     wsprintfW(val, L"%d", s->idleDimPercent);
@@ -320,6 +380,7 @@ void Settings_Save(Settings *s)
     }
 
     SaveHomeAssistant(s);
+    SaveMonitorCurves(s);
 
     /* Save schedule enabled flag */
     WritePrivateProfileStringW(L"Settings", L"ScheduleEnabled",
@@ -372,7 +433,7 @@ BOOL Settings_GetAutostart(void)
 /* The entry key of monitor i: its name, plus " #2", " #3" and so on for a
    second or third monitor of the same name, so two identical models keep
    separate ranges instead of overwriting one shared entry. */
-static void RangeKey(const MonitorList *ml, int i, WCHAR *key, int cch)
+void Settings_MonitorKey(const MonitorList *ml, int i, WCHAR *key, int cch)
 {
     int nth = 1;
     for (int j = 0; j < i; j++)
@@ -383,6 +444,17 @@ static void RangeKey(const MonitorList *ml, int i, WCHAR *key, int cch)
     else
         _snwprintf(key, cch - 1, L"%s #%d", ml->monitors[i].name, nth);
     key[cch - 1] = L'\0';
+}
+
+int Settings_FindMonitor(const MonitorList *ml, const WCHAR *key)
+{
+    WCHAR k[MONITOR_KEY_MAX];
+    for (int i = 0; i < ml->count; i++) {
+        Settings_MonitorKey(ml, i, k, MONITOR_KEY_MAX);
+        if (wcscmp(k, key) == 0)
+            return i;
+    }
+    return -1;
 }
 
 static int RangeFind(const Settings *s, const WCHAR *key)
@@ -406,8 +478,8 @@ static int RangeEntry(Settings *s, const WCHAR *key, BOOL create)
     if (s->rangeCount >= MAX_RANGES)
         return -1;
     int i = s->rangeCount++;
-    wcsncpy(s->rangeNames[i], key, 135);
-    s->rangeNames[i][135] = L'\0';
+    wcsncpy(s->rangeNames[i], key, MONITOR_KEY_MAX - 1);
+    s->rangeNames[i][MONITOR_KEY_MAX - 1] = L'\0';
     s->rangeLo[i] = s->rangeNewLo;
     s->rangeHi[i] = s->rangeNewHi;
     return i;
@@ -422,14 +494,14 @@ static BOOL HasRange(const BrightMonitor *mon)
 
 void Settings_ApplyRanges(Settings *s, MonitorList *ml)
 {
-    WCHAR key[136];
+    WCHAR key[MONITOR_KEY_MAX];
     for (int i = 0; i < ml->count; i++) {
         BrightMonitor *mon = &ml->monitors[i];
         mon->rangeLo = 0;
         mon->rangeHi = 100;
         if (!HasRange(mon))
             continue;
-        RangeKey(ml, i, key, 136);
+        Settings_MonitorKey(ml, i, key, MONITOR_KEY_MAX);
         int e = RangeEntry(s, key, mon->controllable);
         if (e < 0)
             continue;
@@ -441,23 +513,54 @@ void Settings_ApplyRanges(Settings *s, MonitorList *ml)
 
 BOOL Settings_KnownMonitor(const Settings *s, const MonitorList *ml, int i)
 {
-    WCHAR key[136];
-    RangeKey(ml, i, key, 136);
+    WCHAR key[MONITOR_KEY_MAX];
+    Settings_MonitorKey(ml, i, key, MONITOR_KEY_MAX);
     return RangeFind(s, key) >= 0;
 }
 
 void Settings_StoreRanges(Settings *s, const MonitorList *ml)
 {
-    WCHAR key[136];
+    WCHAR key[MONITOR_KEY_MAX];
     for (int i = 0; i < ml->count; i++) {
         const BrightMonitor *mon = &ml->monitors[i];
         if (!HasRange(mon))
             continue;
-        RangeKey(ml, i, key, 136);
+        Settings_MonitorKey(ml, i, key, MONITOR_KEY_MAX);
         int e = RangeEntry(s, key, mon->controllable);
         if (e < 0)
             continue;
         s->rangeLo[e] = mon->rangeLo;
         s->rangeHi[e] = mon->rangeHi;
     }
+}
+
+AmbientCurve *Settings_MonitorCurve(Settings *s, const MonitorList *ml, int i, BOOL create)
+{
+    WCHAR key[MONITOR_KEY_MAX];
+    Settings_MonitorKey(ml, i, key, MONITOR_KEY_MAX);
+    for (int e = 0; e < s->monCurveCount; e++)
+        if (wcscmp(s->monCurveNames[e], key) == 0)
+            return &s->monCurves[e];
+    if (!create)
+        return NULL;
+    /* Reuse an entry emptied by a reset before adding one. */
+    int e = 0;
+    while (e < s->monCurveCount && s->monCurves[e].count > 0)
+        e++;
+    if (e == s->monCurveCount) {
+        if (s->monCurveCount >= MAX_RANGES)
+            return NULL;
+        s->monCurveCount++;
+    }
+    lstrcpynW(s->monCurveNames[e], key, MONITOR_KEY_MAX);
+    s->monCurves[e].count = 0;
+    return &s->monCurves[e];
+}
+
+int Settings_LearnedPoints(const Settings *s)
+{
+    int n = s->haCurve.count;
+    for (int e = 0; e < s->monCurveCount; e++)
+        n += s->monCurves[e].count;
+    return n;
 }
