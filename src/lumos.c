@@ -749,7 +749,10 @@ static void RemoveMouseHook(void)
     if (!g_hookThread)
         return;
     PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
-    WaitForSingleObject(g_hookThread, 2000);
+    /* A thread that has not ended keeps its handle, so ConfigureMouseHook
+       does not start a second hook next to it. */
+    if (WaitForSingleObject(g_hookThread, 2000) != WAIT_OBJECT_0)
+        return;
     CloseHandle(g_hookThread);
     g_hookThread = NULL;
 }
@@ -758,6 +761,11 @@ static void RemoveMouseHook(void)
    set to Off, no global mouse hook is installed at all. */
 static void ConfigureMouseHook(void)
 {
+    /* A thread that was slow to end at the last removal has ended by now. */
+    if (g_hookThread && WaitForSingleObject(g_hookThread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_hookThread);
+        g_hookThread = NULL;
+    }
     if (g_settings.wheelMode == WHEEL_OFF)
         RemoveMouseHook();
     else if (!g_hookThread)

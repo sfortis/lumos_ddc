@@ -90,6 +90,10 @@ static BOOL ParseEdidName(const BYTE *edid, DWORD edidLen, WCHAR *out, int outLe
             for (int k = 5; k < 18 && j < outLen - 1; k++) {
                 BYTE c = edid[off + k];
                 if (c == 0x0A || c == 0x00) break;
+                /* The name becomes a key and a value in config.ini, where
+                   these characters end a key, a line or start a section. */
+                if (c < 0x20 || c == '=' || c == '[' || c == ']' || c == ';')
+                    c = ' ';
                 out[j++] = (WCHAR)c;
             }
             /* Trim trailing spaces */
