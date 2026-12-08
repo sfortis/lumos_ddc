@@ -235,6 +235,8 @@ static void ManualMonitorChange(int index);
 static BOOL OnlyOneControllable(void);
 static BOOL ApplyMaster(int level);
 static int  MonitorLevelFor(int i, int master);
+static int  OwnAverage(void);
+static int  MasterNow(void);
 static int  MasterTargetFromMonitors(void);
 static int  DisplayedMasterLevel(void);
 static void Idle_Tick(void);
@@ -264,7 +266,7 @@ static void RangeChanged(int masterLevel)
        the change, so it starts again with the new one. */
     if (g_autoFading)
         Auto_StartFade(g_autoFade.to[0]);
-    else
+    else if (OwnAverage() < 0)   /* a monitor on its own curve does not use its range */
         ApplyMaster(g_masterTarget);
 }
 
@@ -901,7 +903,7 @@ static BOOL StepMaster(int delta)
        level, and the read cost about half of every step, which made the tray
        wheel lag. */
     BOOL ok = TRUE;
-    TIMED("step: ApplyMaster", ok = ApplyMaster(g_masterTarget + delta));
+    TIMED("step: ApplyMaster", ok = ApplyMaster(MasterNow() + delta));
 
     /* Update popup if visible */
     UI_RefreshPopup(g_hwndPopup, &g_monitors);
@@ -1039,10 +1041,13 @@ static Settings    *AppSettings(void) { return &g_settings; }
    monitor level is two master levels, so 37 read back as 38), and it was
    shown next to the exact value in the auto brightness panel. While the idle
    dim holds the monitors, g_masterTarget is the level to come back to, so
-   the monitors are read instead. */
+   the monitors are read instead. When every monitor follows its own curve,
+   it is the average of their levels (OwnAverage). */
 static int DisplayedMasterLevel(void)
 {
-    int v = (!g_idleDimmed && g_masterTarget >= 0) ? g_masterTarget : MasterTargetFromMonitors();
+    int v = OwnAverage();
+    if (v < 0)
+        v = (!g_idleDimmed && g_masterTarget >= 0) ? g_masterTarget : MasterTargetFromMonitors();
     return v < 0 ? 0 : (v > 100 ? 100 : v);
 }
 
@@ -1541,7 +1546,7 @@ static void Auto_PublishInfo(void)
     const Settings *s = &g_settings;
     AutoInfo info;
     memset(&info, 0, sizeof(info));
-    info.level = g_masterTarget;
+    info.level = MasterNow();
     info.curve = s->haCurve;
     /* The label is "Area: Name"; the area alone is enough in the popup. */
     const WCHAR *label = s->haSensorLabel[0] ? s->haSensorLabel : s->haSensor;
@@ -1571,7 +1576,8 @@ static void Auto_PublishInfo(void)
     info.lux = g_autoRawLux;
     /* A change is seen but not applied yet: held for confirmation, or a small
        one waiting for the readings to agree. */
-    info.adjusting = g_autoFilter.pending || g_autoGate.count > 0 || g_autoFading;
+    info.adjusting = g_autoFilter.pending || g_autoFilter.steady > 0 ||
+                     g_autoGate.count > 0 || g_autoFading;
     UI_SetAutoInfo(g_hwndPopup, &info);
 }
 
@@ -1631,16 +1637,47 @@ static int MonitorLevelFor(int i, int master)
     return AutoLevel_Target(own, master, mon->rangeLo, mon->rangeHi, g_autoLux);
 }
 
+/* The All Monitors level when every monitor follows its own curve: the
+   average of the monitors' levels, or -1 when a monitor still follows the
+   master curve. The master curve's level then matches no monitor, and the
+   popup showed 35% above monitors at 15, 8 and 8 (issue #6). During an idle
+   dim the monitors show the idle level, so their curves are read instead. */
+static int OwnAverage(void)
+{
+    if (!Auto_Owns())
+        return -1;
+    int sum = 0, n = 0;
+    for (int i = 0; i < g_monitors.count; i++) {
+        BrightMonitor *mon = &g_monitors.monitors[i];
+        if (!mon->controllable)
+            continue;
+        const AmbientCurve *own = Settings_MonitorCurve(&g_settings, &g_monitors, i, FALSE);
+        if (!own || own->count == 0)
+            return -1;
+        sum += g_idleDimmed ? MonitorLevelFor(i, g_masterTarget) : Monitor_GetPercent(mon);
+        n++;
+    }
+    return n > 0 ? (sum + n / 2) / n : -1;
+}
+
+/* The All Monitors level a manual change starts from. */
+static int MasterNow(void)
+{
+    int avg = OwnAverage();
+    return avg >= 0 ? avg : g_masterTarget;
+}
+
 /* Write an All Monitors level, the way every manual change of All Monitors
    does (hotkeys, wheel, presets, the popup's master slider, lumosctl). Under
    auto brightness a monitor with its own curve moves by the same distance
    from where it is, so the difference the user set between monitors stays;
-   the others follow the level through their range. */
+   the others follow the level through their range. The distance is counted
+   from MasterNow, the level the popup shows. */
 static BOOL ApplyMaster(int level)
 {
     if (level < 0) level = 0;
     if (level > 100) level = 100;
-    int from = g_masterTarget;
+    int from = MasterNow();
     g_masterTarget = level;
     if (!Auto_Owns() || from < 0)
         return Monitor_SetAllBrightness(&g_monitors, level);
@@ -1955,8 +1992,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             /* A right click sends button messages just before; without one,
                the menu was opened from the keyboard. The button-up counts too,
                so a long press still reads as a click. */
-            ShowContextMenu(hwnd, &anchor,
-                            GetTickCount() - g_trayRightClickTick > TRAY_CLICK_WINDOW_MS);
+            {
+                BOOL fromKeyboard = GetTickCount() - g_trayRightClickTick > TRAY_CLICK_WINDOW_MS;
+                /* A right click opens the menu at the cursor, like the popup.
+                   The anchor of the tray message is in physical pixels, and
+                   with display scaling above 100% it put the menu far to the
+                   right of the icon, on the next monitor (issue #9). */
+                ShowContextMenu(hwnd, fromKeyboard ? &anchor : NULL, fromKeyboard);
+            }
             break;
         }
         return 0;

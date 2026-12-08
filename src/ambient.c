@@ -162,7 +162,9 @@ double Ambient_LatestLux(const AmbientFilter *f)
 {
     if (!f->primed)
         return 0;
-    return FromLog(f->pending ? f->pendingLog : f->logLux);
+    if (f->pending)
+        return FromLog(f->pendingLog);
+    return FromLog(f->steady > 0 ? f->steadyLog : f->logLux);
 }
 
 double Ambient_Smooth(AmbientFilter *f, double lux)
@@ -172,14 +174,33 @@ double Ambient_Smooth(AmbientFilter *f, double lux)
         f->primed = 1;
         f->logLux = x;
         f->pending = 0;
+        f->steady = 0;
     } else {
         double d = x - f->logLux;
         /* A large change must be large on the log scale and in lux: 0 to 8 lx
            is 0.255 on the scale, but it is the noise of a dark room. */
         int large = fabs(d) >= AMBIENT_STEP &&
                     fabs(ClampLux(lux) - FromLog(f->logLux)) >= AMBIENT_MIN_JUMP_LUX;
-        if (!large) {
+        if (!large && fabs(d) >= AMBIENT_STEP) {
+            /* Large on the log scale but only a few lux: the dark-room noise,
+               or a real change in a dim room (1 to 12 lx). The noise does not
+               repeat; a real change does, so readings that agree are taken
+               after AMBIENT_STEADY of them. Until then the value is held. */
             f->pending = 0;
+            if (f->steady > 0 && (f->steadyLog - f->logLux) * d > 0 &&
+                fabs(x - f->steadyLog) < AMBIENT_STEP / 2) {
+                f->steady++;
+            } else {
+                f->steady = 1;
+                f->steadyLog = x;
+            }
+            if (f->steady >= AMBIENT_STEADY) {
+                f->logLux = x;
+                f->steady = 0;
+            }
+        } else if (!large) {
+            f->pending = 0;
+            f->steady = 0;
             f->logLux += AMBIENT_SLOW * d;
         } else if (f->pending && (f->pendingLog - f->logLux) * d > 0 &&
                    fabs(x - f->pendingLog) < AMBIENT_STEP / 2) {
@@ -189,9 +210,11 @@ double Ambient_Smooth(AmbientFilter *f, double lux)
                final one; it is held again below and confirmed by the next. */
             f->logLux = x;
             f->pending = 0;
+            f->steady = 0;
         } else {
             f->pending = 1;                         /* hold until the next reading */
             f->pendingLog = x;
+            f->steady = 0;
         }
     }
     return FromLog(f->logLux);

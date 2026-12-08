@@ -151,6 +151,24 @@ int main(void)
     s = Ambient_Smooth(&step, 130);
     CHECK(s > 125 && s < 135, "a medium step (77 to 130 lx) takes the confirmed path");
 
+    /* A dim room: 1 to 12 lx is large on the log scale but only 11 lx. It
+       is taken after AMBIENT_STEADY agreeing readings (issue #10). */
+    AmbientFilter dim = { 0 };
+    for (int i = 0; i < 20; i++) Ambient_Smooth(&dim, 1);
+    s = Ambient_Smooth(&dim, 12);
+    CHECK(s < 2 && !dim.pending, "1 to 12 lx is held, without the 3 s confirmation");
+    CHECK(Ambient_LatestLux(&dim) > 11, "the latest lux is the reading being counted");
+    for (int i = 1; i < AMBIENT_STEADY; i++) s = Ambient_Smooth(&dim, i % 2 ? 11 : 12);
+    CHECK(s > 10.5 && s < 12.5, "and followed once the readings agree");
+    for (int i = 0; i < AMBIENT_STEADY; i++) s = Ambient_Smooth(&dim, 1);
+    CHECK(s < 1.5, "12 to 1 lx the same way");
+    AmbientFilter blip = { 0 };
+    for (int i = 0; i < 20; i++) Ambient_Smooth(&blip, 0);
+    for (int i = 1; i < AMBIENT_STEADY; i++) Ambient_Smooth(&blip, 8);
+    s = Ambient_Smooth(&blip, 0);
+    for (int i = 1; i < AMBIENT_STEADY; i++) s = Ambient_Smooth(&blip, 8);
+    CHECK(s < 1, "readings that do not repeat often enough in a row change nothing");
+
     /* The noisy FP2: random 0 or 5 lx for 16 hours of 15 s polls changes the
        level rarely (about 23 times in the simulation). */
     Ambient_DefaultCurve(&c);
@@ -168,23 +186,25 @@ int main(void)
     snprintf(msg, sizeof msg, "noisy sensor changed the level %d times in 16 h", changes);
     CHECK(changes <= 35, msg);
 
-    /* 0, 5 or 8 lx at random: the level moves in small gated steps only,
-       never in a jump. */
+    /* 0, 5 or 8 lx at random: the level moves in small gated steps. A jump
+       needs AMBIENT_STEADY readings of 8 lx in a row after the value has
+       settled near 0, which the simulation shows a few times in 16 hours
+       (the price of following a real 1 to 12 lx change, issue #10). */
     AmbientFilter noisy8 = { 0 };
     Ambient_GateReset(&gate);
-    int biggest = 0, last = -1;
+    int jumps = 0, last = -1;
     for (int i = 0; i < 3840; i++) {
         seed = seed * 1103515245u + 12345u;
         unsigned k = (seed >> 16) % 3;
         double raw = k == 0 ? 0 : k == 1 ? 5 : 8;
         if (Ambient_Decide(&gate, Ambient_LevelFor(&c, Ambient_Smooth(&noisy8, raw)))) {
-            if (last >= 0 && i > 40 && abs(gate.lastApplied - last) > biggest)
-                biggest = abs(gate.lastApplied - last);
+            if (last >= 0 && i > 40 && abs(gate.lastApplied - last) >= AMBIENT_BIG)
+                jumps++;
             last = gate.lastApplied;
         }
     }
-    snprintf(msg, sizeof msg, "0/5/8 lx noise moved the level by %d at most", biggest);
-    CHECK(biggest < AMBIENT_BIG, msg);
+    snprintf(msg, sizeof msg, "0/5/8 lx noise made %d jumps of %d levels or more in 16 h", jumps, AMBIENT_BIG);
+    CHECK(jumps <= 6, msg);
 
     /* Gate */
     AmbientGate g2;
