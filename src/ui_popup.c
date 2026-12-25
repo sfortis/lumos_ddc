@@ -193,7 +193,8 @@ static void AutoStatusText(WCHAR *left, WCHAR *right, int cch)
         return;
     case AUTO_INFO_PAUSED:
         lstrcpynW(left, L"Auto brightness paused", cch);
-        lstrcpynW(right, L"built-in display only", cch);
+        _snwprintf(right, cch - 1, L"needs %s", a->waitFor);
+        right[cch - 1] = L'\0';
         return;
     default:
         break;
@@ -334,7 +335,7 @@ static void AutoSpokenText(WCHAR *out, int cch)
         _snwprintf(out, cch - 1, L"Auto brightness: Home Assistant offline, the schedule is active");
         break;
     case AUTO_INFO_PAUSED:
-        _snwprintf(out, cch - 1, L"Auto brightness paused, only the built-in display is connected");
+        _snwprintf(out, cch - 1, L"Auto brightness paused, it needs %s", a->waitFor);
         break;
     case AUTO_INFO_CONNECTING:
         _snwprintf(out, cch - 1, L"Auto brightness, %s, connecting", a->place);

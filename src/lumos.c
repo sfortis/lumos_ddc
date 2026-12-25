@@ -171,7 +171,7 @@ static int          g_scheduleLastApplied = -1;    /* last brightness pushed by 
 static int          g_masterTarget = -1;      /* intended base percent, tracked across hotkey presses */
 static BOOL         g_autoSavePending;  /* a learned curve point waits to be saved (AUTO_SAVE_TIMER_ID) */
 static BOOL         g_idleDimmed = FALSE;     /* TRUE while the idle level is on the monitors */
-static BOOL         g_autoPaused = FALSE;     /* undocked: auto brightness and the schedule stop (Auto_PauseWanted) */
+static BOOL         g_autoPaused = FALSE;     /* no chosen monitor: auto brightness and the schedule stop (Auto_PauseWanted) */
 /* A fade in progress: item 0 is the All Monitors level, item i + 1 monitor i
    of the list it started with (g_autoFadeMonitors monitors). */
 static AutoFade      g_autoFade;
@@ -362,7 +362,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLineA, int showCmd
     UI_SetMasterApply(ApplyMaster);
     UI_SetMasterLevelSource(DisplayedMasterLevel);
     SetTimer(g_hwndHidden, SCHEDULE_TIMER_ID, SCHEDULE_TICK_MS, NULL);
-    g_autoPaused = Auto_PauseWanted();   /* started undocked: the schedule must not run either */
+    g_autoPaused = Auto_PauseWanted();   /* started away: the schedule must not run either */
     Schedule_ApplyNow();
 
     /* Idle auto-dim tick. Always armed: the handler returns at once when the
@@ -1221,7 +1221,7 @@ static void Schedule_ApplyNow(void)
     if (Auto_Owns())
         return;   /* the light sensor sets the level; the schedule is the fallback */
     if (g_autoPaused)
-        return;   /* undocked: Windows sets the built-in display */
+        return;   /* away from the chosen monitors: Lumos changes nothing by itself */
 
     /* The idle level owns the monitors right now. Leave it alone and force a
        re-push once the user is back, since by then the schedule value for the
@@ -1274,8 +1274,8 @@ static void ReapplyBrightness(BOOL afterIdle)
         Schedule_ApplyNow();
         return;
     }
-    /* Undocked with the pause on: Windows sets the built-in display, so a
-       wake does not push our level over it. The return from an idle dim
+    /* Paused, away from the chosen monitors: a wake does not push our level
+       over the one the displays have. The return from an idle dim
        still does, because that dim was ours. */
     if (g_autoPaused && !afterIdle)
         return;
@@ -1490,44 +1490,38 @@ static int           g_autoFailures;    /* failed polls in a row */
 static BOOL          g_autoOnline;      /* Home Assistant answered recently */
 static BOOL          g_autoNoReading;   /* the last answer was "unavailable" or "unknown" */
 static BOOL          g_autoWasEnabled;  /* haAutoEnabled when Auto_Configure last ran */
+static BOOL          g_autoForceNext;   /* a pause ended: the next reading is written even if the level looks right */
 static int           g_autoCurvePoints; /* learned points then, to notice a reset */
 
-/* The laptop is away from its dock: Windows reports a single display and it
-   is a WMI panel. Counting the displays Windows reports, not only the ones
-   Lumos can set, keeps an external monitor without DDC/CI from looking like
-   no monitor at all. */
-static BOOL OnlyBuiltInDisplay(void)
+/* Auto brightness is on, with an address, a token and a sensor. */
+static BOOL Auto_SetUp(void)
 {
-    if (GetSystemMetrics(SM_CMONITORS) != 1)
-        return FALSE;
-    /* In Duplicate mode Windows reports one display for the panel and the
-       external monitor together, so the list must not hold an external
-       monitor either, answering or expected to answer again. */
-    BOOL builtIn = FALSE;
-    for (int i = 0; i < g_monitors.count; i++) {
-        const BrightMonitor *mon = &g_monitors.monitors[i];
-        if (!mon->controllable && !mon->awaitingAnswer)
-            continue;
-        if (mon->backend != BACKEND_WMI)
-            return FALSE;
-        builtIn = TRUE;
-    }
-    return builtIn;
+    const Settings *s = &g_settings;
+    return s->haAutoEnabled && s->haUrl[0] && s->haToken[0] && s->haSensor[0];
 }
 
-/* Auto brightness is on, the user asked for the pause, and the laptop is
-   undocked. The pause also holds the schedule: the user wants Windows to set
-   the built-in display then, and the schedule would otherwise take over as
-   the fallback of auto brightness (issue #8). */
+/* Auto brightness is on and limited to monitors of which none is connected:
+   the laptop is away from the room of the light sensor, undocked or on other
+   monitors. The pause also holds the schedule, which would otherwise take over
+   as the fallback of auto brightness (issue #8). Without a sensor there is
+   nothing to pause, and the schedule runs. */
 static BOOL Auto_PauseWanted(void)
 {
-    return g_settings.haAutoEnabled && g_settings.haPauseUndocked && OnlyBuiltInDisplay();
+    if (!Auto_SetUp() || Settings_AutoMonitorPresent(&g_settings, &g_monitors))
+        return FALSE;
+    /* A monitor that is slow to wake can show up for a moment as a stand-in
+       without an EDID. It may be a chosen one, so nothing changes until it
+       answers. A monitor with an EDID is known to be another one, even when
+       it never answers DDC/CI. */
+    for (int i = 0; i < g_monitors.count; i++)
+        if (g_monitors.monitors[i].awaitingAnswer && !g_monitors.monitors[i].edidId[0])
+            return g_autoPaused;
+    return TRUE;
 }
 
 static BOOL Auto_Configured(void)
 {
-    const Settings *s = &g_settings;
-    return s->haAutoEnabled && s->haUrl[0] && s->haToken[0] && s->haSensor[0] && !g_autoPaused;
+    return Auto_SetUp() && !g_autoPaused;
 }
 
 /* Auto brightness owns the level: it is set up, Home Assistant answers, and
@@ -1560,8 +1554,13 @@ static void Auto_PublishInfo(void)
         info.state = AUTO_INFO_HIDDEN;
     else if (!s->haAutoEnabled)
         info.state = AUTO_INFO_OFF;
-    else if (g_autoPaused)
+    else if (g_autoPaused) {
         info.state = AUTO_INFO_PAUSED;
+        if (s->autoMonCount == 1)
+            lstrcpynW(info.waitFor, s->autoMonNames[0], 64);
+        else
+            _snwprintf(info.waitFor, 63, L"one of %d monitors", s->autoMonCount);
+    }
     else if (!Auto_Configured() || !g_autoOnline)
         info.state = AUTO_INFO_OFFLINE;
     else if (g_autoNoReading)
@@ -1830,7 +1829,8 @@ static void Auto_OnReading(AutoReading *r)
         if (r->hasValue) {
             g_autoRawLux = r->lux;
             g_autoLux = Ambient_Smooth(&g_autoFilter, r->lux);
-            Auto_Apply(FALSE);
+            Auto_Apply(g_autoForceNext);
+            g_autoForceNext = FALSE;
             if (g_autoFilter.pending)
                 SetTimer(g_hwndHidden, AUTO_CONFIRM_TIMER_ID, AUTO_CONFIRM_MS, NULL);
         }
@@ -1890,7 +1890,11 @@ static void Auto_Learn(int index)
 /* Start, restart or stop polling after the settings changed. */
 static void Auto_Configure(void)
 {
+    BOOL wasPaused = g_autoPaused;
     g_autoPaused = Auto_PauseWanted();
+    /* The monitors may have changed during the pause, while g_masterTarget
+       still holds the level from before it. */
+    g_autoForceNext = Auto_Configured() && (wasPaused || g_autoForceNext);
     g_autoWasEnabled = g_settings.haAutoEnabled;
     g_autoCurvePoints = Settings_LearnedPoints(&g_settings);
     g_autoGen++;
@@ -1924,7 +1928,7 @@ static BOOL Auto_UpdatePause(void)
 {
     if (Auto_PauseWanted() == g_autoPaused)
         return FALSE;
-    DbgLog("auto: %s", g_autoPaused ? "displays docked, pause ends" : "built-in display only, paused");
+    DbgLog("auto: %s", g_autoPaused ? "a chosen monitor is connected, pause ends" : "no chosen monitor connected, paused");
     Auto_Configure();
     return TRUE;
 }
@@ -2061,7 +2065,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 Settings_SetAutostart(g_settings.autostart);
             Settings_Save(&g_settings);
             ConfigureMouseHook();         /* the tray wheel may have been set to Off or back */
-            Auto_UpdatePause();           /* the pause switch changed, or auto brightness did */
+            Auto_UpdatePause();           /* the chosen monitors changed, or auto brightness did */
+            Auto_PublishInfo();           /* the panel names the monitor it waits for */
             if (!g_settings.idleDimEnabled)
                 Idle_Restore();           /* undo an active dim right away */
             LayoutConfigure();
@@ -2293,7 +2298,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             waiting = MarkKnownUnanswered(&g_monitors);
             Settings_ApplyRanges(&g_settings, &g_monitors);
             g_hwndPopup = UI_CreatePopup(g_hInst, &g_monitors);
-            Auto_UpdatePause();   /* docked or undocked: before the restore below */
+            Auto_UpdatePause();   /* chosen monitor there or gone: before the restore below */
             BOOL refade = wasFading && fadeTarget >= 0 && Auto_Owns();
             /* g_idleDimmed is included so a monitor plugged in during an idle
                stretch gets the idle level too, instead of staying bright. */

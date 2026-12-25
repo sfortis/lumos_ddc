@@ -9,7 +9,8 @@ static HWND g_setHwnd = NULL;
 /* Rows are data, not code: the table below drives rendering, hit testing,
    keyboard focus and the screen reader model, so adding a setting later is one
    BuildSettingsRows line. */
-enum { SET_SECTION = 0, SET_TOGGLE, SET_NUMBER, SET_HOTKEY, SET_ACTION };
+enum { SET_SECTION = 0, SET_TOGGLE, SET_NUMBER, SET_HOTKEY, SET_ACTION,
+       SET_NOTE };   /* a line of small text, drawing only like the section titles */
 
 /* What a SET_ACTION row does when it is clicked or activated. */
 enum { SET_ACT_HASS = 1, SET_ACT_RESET_CURVE };
@@ -25,7 +26,7 @@ enum { SETHIT_NONE = 0, SETHIT_MINUS, SETHIT_PLUS, SETHIT_TOGGLE, SETHIT_HOTKEY,
 
 typedef struct {
     int    kind;
-    WCHAR  label[MAX_PRESET_NAME + 16];
+    WCHAR  label[SET_CHOICE_TEXT];
     int   *ival;      /* SET_NUMBER: the value being edited */
     BOOL  *bval;      /* SET_TOGGLE: the flag being edited */
     Hotkey *hval;     /* SET_HOTKEY: the combination being edited */
@@ -46,7 +47,11 @@ enum { SET_WHEN_ALWAYS = 0, SET_WHEN_NO_AUTO };
 /* Space above a section that has a divider; the line sits in the middle of it. */
 #define SET_DIVIDER_H 12
 
-#define MAX_SET_ROWS (MAX_PRESETS + MAX_MONITORS + 16)
+/* The connected monitors and the chosen ones that are not connected. */
+#define SET_AUTO_MON_MAX (MAX_MONITORS + MAX_AUTO_MONITORS)
+#define SET_NOTE_H 22
+
+#define MAX_SET_ROWS (MAX_PRESETS + SET_AUTO_MON_MAX + 28)
 
 typedef struct {
     /* Working copy. Edits are discarded unless the user hits Save, which is why
@@ -61,7 +66,12 @@ typedef struct {
     int   presetValues[MAX_PRESETS];
     int   presetCount;
     BOOL  haAutoEnabled;
-    BOOL  haPauseUndocked;
+    /* The monitors auto brightness can be limited to. */
+    int   autoMonCount;
+    BOOL  autoMonOn[SET_AUTO_MON_MAX];
+    BOOL  autoMonHere[SET_AUTO_MON_MAX];
+    WCHAR autoMonIds[SET_AUTO_MON_MAX][EDID_ID_MAX];
+    WCHAR autoMonNames[SET_AUTO_MON_MAX][MONITOR_KEY_MAX];
     BOOL  haResetCurve;            /* forget the learned points on Save */
     Hotkey hotkeys[HOTKEY_COUNT];
     /* Tray icon wheel: choice 0 is Off, 1 is All Monitors, then one monitor
@@ -191,8 +201,17 @@ static void BuildSettingsRows(SetEditData *d)
     SetAddRow(d, SET_SECTION, L"HOME ASSISTANT");
     SetAddAction(d, L"Configure", SET_ACT_HASS);
     SetAddToggle(d, L"Auto brightness", &d->haAutoEnabled);
-    SetAddToggle(d, L"Pause when undocked", &d->haPauseUndocked);
     SetAddAction(d, L"Learned curve", SET_ACT_RESET_CURVE);
+
+    SetAddRow(d, SET_SECTION, L"AUTO BRIGHTNESS ONLY WITH");
+    for (int i = 0; i < d->autoMonCount; i++) {
+        WCHAR label[SET_CHOICE_TEXT];
+        _snwprintf(label, SET_CHOICE_TEXT - 1, d->autoMonHere[i] ? L"%s" : L"%s (not connected)",
+                   d->autoMonNames[i]);
+        label[SET_CHOICE_TEXT - 1] = L'\0';
+        SetAddToggle(d, label, &d->autoMonOn[i]);
+    }
+    SetAddRow(d, SET_NOTE, L"");   /* the text follows the switches, see SetNoteText */
 
     if (d->presetCount > 0) {
         SetAddRow(d, SET_SECTION, L"PRESETS");
@@ -214,12 +233,30 @@ static BOOL SetRowEnabled(const SetEditData *d, const SetRow *r)
     return r->when != SET_WHEN_NO_AUTO || !SetAutoOn(d);
 }
 
+/* What the switches of "Auto brightness only with" mean as they stand. */
+static const WCHAR *SetNoteText(const SetEditData *d)
+{
+    if (d->autoMonCount == 0)
+        return L"Connect an external monitor to choose it";
+    for (int i = 0; i < d->autoMonCount; i++)
+        if (d->autoMonOn[i])
+            return L"Paused unless one of the selected is connected";
+    return L"None selected: works with any display";
+}
+
+static BOOL SetIsAutoMonitorRow(const SetEditData *d, const SetRow *r)
+{
+    return r->bval >= d->autoMonOn && r->bval < d->autoMonOn + SET_AUTO_MON_MAX;
+}
+
 static const WCHAR kFallbackNote[] = L"Used if Home Assistant is offline";
 
 static int SetRowHeight(SetRow *r)
 {
     if (r->kind == SET_SECTION)
         return SET_SECTION_H + (r->divider ? SET_DIVIDER_H : 0);
+    if (r->kind == SET_NOTE)
+        return SET_NOTE_H;
     return SET_ROW_H;
 }
 
@@ -378,16 +415,23 @@ static void SetActionText(SetEditData *d, SetRow *r, WCHAR *buf, int cch)
         lstrcpynW(buf, L"Default", cch);
     } else {
         /* The points the user set on All Monitors; a monitor's own curve
-           starts as a copy of the master curve, so its points are not counted. */
-        int monitors = 0;
+           starts as a copy of the master curve, so its points are not counted.
+           When only monitors were set, the master curve has no points and is
+           left out: "0 points" read as if nothing was learned. The texts must
+           fit the 162 px of the value, so the one with both is shorter. */
+        int points = s->haCurve.count, monitors = 0;
         for (int e = 0; e < s->monCurveCount; e++)
             if (s->monCurves[e].count > 0)
                 monitors++;
+        const WCHAR *pointWord = points == 1 ? L"point" : L"points";
+        const WCHAR *monitorWord = monitors == 1 ? L"monitor" : L"monitors";
         if (monitors == 0)
-            _snwprintf(buf, cch - 1, L"%d points, click to reset", s->haCurve.count);
+            _snwprintf(buf, cch - 1, L"%d %s, click to reset", points, pointWord);
+        else if (points == 0)
+            _snwprintf(buf, cch - 1, L"%d %s, click to reset", monitors, monitorWord);
         else
-            _snwprintf(buf, cch - 1, L"%d points, %d %s, click to reset", s->haCurve.count,
-                       monitors, monitors == 1 ? L"monitor" : L"monitors");
+            _snwprintf(buf, cch - 1, L"%d %s, %d %s, reset", points, pointWord,
+                       monitors, monitorWord);
         buf[cch - 1] = L'\0';
     }
 }
@@ -403,7 +447,7 @@ static int SetHitTest(SetEditData *d, int x, int y, int *outHit)
         SetRow *r = &d->rows[i];
         int rh = SetRowHeight(r);
         if (y >= top && y < top + rh) {
-            if (r->kind == SET_SECTION) return -1;
+            if (r->kind == SET_SECTION || r->kind == SET_NOTE) return -1;
             if (!SetRowEnabled(d, r)) {
                 *outHit = SETHIT_ROW;   /* like a label: it moves the window */
                 return i;
@@ -522,6 +566,15 @@ static void RenderSettings(HWND hwnd, SetEditData *d)
             continue;
         }
 
+        if (r->kind == SET_NOTE) {
+            RECT rc = { 16, y, w - 16, y + SET_NOTE_H };
+            SelectObject(dc, hFontSmall);
+            SetTextColor(dc, HexToColorRef(CLR_SUBTEXT));
+            DrawTextW(dc, SetNoteText(d), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += SET_NOTE_H;
+            continue;
+        }
+
         if (r->kind == SET_SECTION) {
             if (r->divider) {
                 /* The same line as the separators of the context menu. */
@@ -549,6 +602,7 @@ static void RenderSettings(HWND hwnd, SetEditData *d)
 
         BOOL enabled = SetRowEnabled(d, r);
         int labelRight = (r->kind == SET_HOTKEY) ? w - 184 : (r->kind == SET_ACTION) ? w - 196 :
+                         (r->kind == SET_TOGGLE) ? w - 58 :
                          (r->unit == SET_UNIT_CHOICE) ? w - 124 - (SET_CHOICE_VALUE_W - 46) : w - 124;
         RECT rcLabel = { 16, y, labelRight, y + SET_ROW_H };
         SelectObject(dc, hFont);
@@ -697,7 +751,8 @@ static void RenderSettings(HWND hwnd, SetEditData *d)
 static BOOL SetRowFocusable(SetEditData *d, int row)
 {
     return row == SET_CANCEL(d) || row == SET_SAVE(d) ||
-           (row >= 0 && row < d->rowCount && d->rows[row].kind != SET_SECTION);
+           (row >= 0 && row < d->rowCount && d->rows[row].kind != SET_SECTION &&
+            d->rows[row].kind != SET_NOTE);
 }
 
 static int SetRowFromModel(SetEditData *d, int index)
@@ -759,7 +814,12 @@ static void SetA11yDescribe(void *ctx, int index, A11yItem *out)
         out->role = ROLE_SYSTEM_CHECKBUTTON;
         if (r->bval && *r->bval)
             out->state |= STATE_SYSTEM_CHECKED;
-        if (SetRowEnabled(d, r)) {
+        if (SetIsAutoMonitorRow(d, r)) {
+            /* The section title that explains the switch is not in the tree. */
+            _snwprintf(out->name, 159, L"Auto brightness only with %s", r->label);
+            out->name[159] = L'\0';
+            wcscpy(out->action, L"Toggle");
+        } else if (SetRowEnabled(d, r)) {
             wcsncpy(out->name, r->label, 159);
             wcscpy(out->action, L"Toggle");
         } else {
@@ -998,7 +1058,13 @@ static void SetCommit(SetEditData *d)
     for (int i = 0; i < HOTKEY_COUNT; i++)
         s->hotkeys[i] = d->hotkeys[i];
     s->haAutoEnabled = d->haAutoEnabled;
-    s->haPauseUndocked = d->haPauseUndocked;
+    s->autoMonCount = 0;
+    for (int i = 0; i < d->autoMonCount && s->autoMonCount < MAX_AUTO_MONITORS; i++) {
+        if (!d->autoMonOn[i])
+            continue;
+        wcscpy(s->autoMonIds[s->autoMonCount], d->autoMonIds[i]);
+        wcscpy(s->autoMonNames[s->autoMonCount++], d->autoMonNames[i]);
+    }
     if (d->haResetCurve) {
         s->haCurve.count = 0;   /* back to the default curve */
         for (int e = 0; e < s->monCurveCount; e++)
@@ -1396,6 +1462,42 @@ static void SetBuildWheelChoices(SetEditData *d, const Settings *s, const Monito
     d->wheelChoiceCount = n;
 }
 
+/* The monitors auto brightness can be limited to: every connected external
+   monitor with an EDID, off unless it was chosen, then the chosen ones that
+   are not connected. The built-in display is left out: it is always there,
+   so choosing it would limit nothing. */
+static void SetBuildAutoMonitors(SetEditData *d, const Settings *s, const MonitorList *ml)
+{
+    int n = 0;
+    for (int i = 0; ml && i < ml->count; i++) {
+        const BrightMonitor *mon = &ml->monitors[i];
+        if (mon->backend == BACKEND_WMI || !mon->edidId[0])
+            continue;
+        BOOL listed = FALSE;   /* two monitors of a model without serial numbers */
+        for (int k = 0; k < n; k++)
+            if (_wcsicmp(d->autoMonIds[k], mon->edidId) == 0)
+                listed = TRUE;
+        if (listed)
+            continue;
+        wcscpy(d->autoMonIds[n], mon->edidId);
+        Settings_MonitorKey(ml, i, d->autoMonNames[n], MONITOR_KEY_MAX);
+        d->autoMonHere[n++] = TRUE;
+    }
+    int here = n;
+    for (int e = 0; e < s->autoMonCount; e++) {
+        int k = 0;
+        while (k < here && _wcsicmp(d->autoMonIds[k], s->autoMonIds[e]) != 0)
+            k++;
+        if (k == here) {
+            k = n++;
+            wcscpy(d->autoMonIds[k], s->autoMonIds[e]);
+            wcscpy(d->autoMonNames[k], s->autoMonNames[e]);
+        }
+        d->autoMonOn[k] = TRUE;
+    }
+    d->autoMonCount = n;
+}
+
 void UI_ShowSettings(HWND hwndOwner, Settings *s, const MonitorList *monitors)
 {
     if (g_setHwnd && IsWindow(g_setHwnd)) {
@@ -1422,7 +1524,7 @@ void UI_ShowSettings(HWND hwndOwner, Settings *s, const MonitorList *monitors)
     for (int i = 0; i < HOTKEY_COUNT; i++)
         g_set.hotkeys[i] = s->hotkeys[i];
     g_set.haAutoEnabled = s->haAutoEnabled;
-    g_set.haPauseUndocked = s->haPauseUndocked;
+    SetBuildAutoMonitors(&g_set, s, monitors);
     SetBuildWheelChoices(&g_set, s, monitors);
     BuildSettingsRows(&g_set);
     g_set.focusRow = SetStepFocus(&g_set, SET_SAVE(&g_set), 1);   /* first editable row */

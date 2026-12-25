@@ -194,9 +194,10 @@ static void GetFriendlyName(HMONITOR hMon, WCHAR *out, int outLen)
  * from the device interface path returned by EnumDisplayDevices. This is the
  * same key WMI exposes as InstanceName (minus a trailing "_N" collection
  * index), so it lets us match a display to its WMI panel generically, without
- * any hardcoded vendor or product IDs.
+ * any hardcoded vendor or product IDs. index is the monitor's number on that
+ * display; it is above 0 only in Duplicate mode.
  */
-static BOOL GetMonitorInstanceKey(HMONITOR hMon, WCHAR *out, int outLen)
+static BOOL GetMonitorInstanceKey(HMONITOR hMon, DWORD index, WCHAR *out, int outLen)
 {
     out[0] = L'\0';
 
@@ -209,7 +210,7 @@ static BOOL GetMonitorInstanceKey(HMONITOR hMon, WCHAR *out, int outLen)
     DISPLAY_DEVICEW dd;
     memset(&dd, 0, sizeof(dd));
     dd.cb = sizeof(dd);
-    if (!EnumDisplayDevicesW(mi.szDevice, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME))
+    if (!EnumDisplayDevicesW(mi.szDevice, index, &dd, EDD_GET_DEVICE_INTERFACE_NAME))
         return FALSE;
 
     /* DeviceID like: \\?\DISPLAY#LEN40BA#5&9a2b9bb&4&UID256#{guid} */
@@ -227,6 +228,32 @@ static BOOL GetMonitorInstanceKey(HMONITOR hMon, WCHAR *out, int outLen)
     }
     out[j] = L'\0';
     return j > 0;
+}
+
+/* The identifier of the one monitor connected here, from the EDID of its own
+   registry instance. GetFriendlyName takes the first instance of the model,
+   which is enough for a name but could be another monitor's serial number. */
+static void GetEdidId(HMONITOR hMon, DWORD index, WCHAR *out)
+{
+    WCHAR key[256], path[400];
+    BYTE edid[2048];   /* extension blocks included; a laptop panel had more than 256 bytes */
+    DWORD len = sizeof(edid);
+    char id[EDID_ID_MAX];
+    out[0] = L'\0';
+    if (!GetMonitorInstanceKey(hMon, index, key, 256))
+        return;
+    _snwprintf(path, 399, L"SYSTEM\\CurrentControlSet\\Enum\\%s\\Device Parameters", key);
+    path[399] = L'\0';
+    LONG err = RegGetValueW(HKEY_LOCAL_MACHINE, path, L"EDID", RRF_RT_REG_BINARY, NULL, edid, &len);
+    if (err != ERROR_SUCCESS || !Edid_Id(edid, (int)len, id, sizeof(id))) {
+        Log("    No EDID id (err=%ld)", err);
+        return;
+    }
+    for (int i = 0; i < EDID_ID_MAX; i++) {
+        out[i] = (WCHAR)id[i];
+        if (!id[i]) break;
+    }
+    Log("    EDID id: %ls", out);
 }
 
 /* Copy a WMI InstanceName, stripping a trailing "_<digits>" collection index. */
@@ -259,7 +286,7 @@ static BOOL TryAttachWmiPanel(EnumCtx *ctx, HMONITOR hMon, BrightMonitor *bm)
         return FALSE;
 
     WCHAR monKey[256];
-    if (!GetMonitorInstanceKey(hMon, monKey, 256))
+    if (!GetMonitorInstanceKey(hMon, 0, monKey, 256))
         return FALSE;
 
     for (int i = 0; i < ctx->wmiCount; i++) {
@@ -333,6 +360,7 @@ static BOOL CALLBACK MonitorEnumProc(HMONITOR hMon, HDC hdcMon, LPRECT lpRect, L
             }
             bm->name[127] = L'\0';
             LogW("    Friendly name", bm->name);
+            GetEdidId(hMon, i, bm->edidId);
 
             /* A monitor that answers a brightness read is controllable, which is
                the only signal we need. */
@@ -394,6 +422,7 @@ void Monitor_Enumerate(MonitorList *ml)
         bm->hasHandle = FALSE;
         bm->hMonitor = NULL;
         wcscpy(bm->name, L"No DDC/CI monitors found");
+        bm->edidId[0] = L'\0';
         bm->rangeLo = 0;
         bm->rangeHi = 100;
         bm->brightnessMin = 0;

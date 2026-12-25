@@ -19,6 +19,9 @@
    with the same name (see Settings_MonitorKey). */
 #define MONITOR_KEY_MAX 136
 
+/* Monitors auto brightness can be limited to (issue #8). */
+#define MAX_AUTO_MONITORS 16
+
 /* What the mouse wheel over the tray icon changes (issue #7). */
 typedef enum { WHEEL_ALL = 0, WHEEL_OFF, WHEEL_MONITOR } WheelMode;
 
@@ -59,9 +62,13 @@ typedef struct {
     WCHAR         haSensor[HASS_ENTITY_MAX];   /* entity_id, empty for none */
     WCHAR         haSensorLabel[200];          /* "Living Room: FP2 Light Level", for display */
     BOOL          haAutoEnabled;
-    /* Auto brightness and the schedule stop while the built-in display is the
-       only one, so a laptop away from its dock is left to Windows (issue #8). */
-    BOOL          haPauseUndocked;
+    /* Auto brightness works only while one of these monitors is connected; an
+       empty list means always. From [AutoMonitors] ("EDID id=name"), so a
+       laptop away from the room of the light sensor is left alone (issue #8).
+       The name is for display only. */
+    int           autoMonCount;
+    WCHAR         autoMonIds[MAX_AUTO_MONITORS][EDID_ID_MAX];
+    WCHAR         autoMonNames[MAX_AUTO_MONITORS][MONITOR_KEY_MAX];
     AmbientCurve  haCurve;
     /* Curves of monitors the user set by themselves under auto brightness,
        from [AutoCurves] ("Name=lux:level,..."), keyed like the ranges and
@@ -106,6 +113,11 @@ int Settings_FindMonitor(const MonitorList *ml, const WCHAR *key);
    create, a monitor without one gets an empty entry (count 0) to fill; NULL
    then means the table is full. */
 AmbientCurve *Settings_MonitorCurve(Settings *s, const MonitorList *ml, int i, BOOL create);
+
+/* TRUE when auto brightness may work with these monitors: no monitor was
+   chosen for it, or at least one of the chosen ones is connected. A monitor
+   that does not answer still counts, since it is there. */
+BOOL Settings_AutoMonitorPresent(const Settings *s, const MonitorList *ml);
 
 /* Learned points of the master curve and of every monitor curve, as the
    Settings window shows them. */

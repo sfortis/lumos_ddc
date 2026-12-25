@@ -59,12 +59,13 @@ typedef enum {
     AUTO_INFO_ACTIVE,       /* on, following the sensor */
     AUTO_INFO_NO_READING,   /* on, the sensor reports "unavailable" */
     AUTO_INFO_OFFLINE,      /* on, Home Assistant does not answer: the schedule rules */
-    AUTO_INFO_PAUSED        /* on, paused: only the built-in display is connected */
+    AUTO_INFO_PAUSED        /* on, paused: no monitor chosen for it is connected */
 } AutoInfoState;
 
 typedef struct {
     AutoInfoState state;
     WCHAR        place[64];   /* the sensor's area, or its name when it has none */
+    WCHAR        waitFor[64]; /* AUTO_INFO_PAUSED: the monitor it waits for */
     double       lux;         /* smoothed reading, valid when hasLux */
     BOOL         hasLux;
     BOOL         adjusting;   /* a change in the light is seen, the level follows shortly */

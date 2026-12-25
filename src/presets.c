@@ -148,7 +148,6 @@ static void LoadHomeAssistant(Settings *s)
     GetPrivateProfileStringW(sec, L"Sensor", L"", s->haSensor, HASS_ENTITY_MAX, s->iniPath);
     GetPrivateProfileStringW(sec, L"SensorLabel", L"", s->haSensorLabel, 200, s->iniPath);
     s->haAutoEnabled = (BOOL)GetPrivateProfileIntW(sec, L"AutoBrightness", 0, s->iniPath);
-    s->haPauseUndocked = (BOOL)GetPrivateProfileIntW(sec, L"PauseWhenUndocked", 0, s->iniPath);
     GetPrivateProfileStringW(sec, L"Curve", L"", buf, 256, s->iniPath);
     char curve[512];
     if (!WideCharToMultiByte(CP_UTF8, 0, buf, -1, curve, sizeof curve, NULL, NULL))
@@ -170,7 +169,6 @@ static void SaveHomeAssistant(Settings *s)
     WritePrivateProfileStringW(sec, L"Sensor", s->haSensor, s->iniPath);
     WritePrivateProfileStringW(sec, L"SensorLabel", s->haSensorLabel, s->iniPath);
     WritePrivateProfileStringW(sec, L"AutoBrightness", s->haAutoEnabled ? L"1" : L"0", s->iniPath);
-    WritePrivateProfileStringW(sec, L"PauseWhenUndocked", s->haPauseUndocked ? L"1" : L"0", s->iniPath);
     char curve[256];
     if (Ambient_Format(&s->haCurve, curve, sizeof curve) < 0)
         curve[0] = '\0';
@@ -213,6 +211,41 @@ static void SaveMonitorCurves(Settings *s)
         MultiByteToWideChar(CP_UTF8, 0, curve, -1, val, 256);
         WritePrivateProfileStringW(L"AutoCurves", s->monCurveNames[i], val, s->iniPath);
     }
+}
+
+/* [AutoMonitors]: one line per monitor auto brightness is limited to. */
+static void LoadAutoMonitors(Settings *s)
+{
+    WCHAR keys[1024];
+    s->autoMonCount = 0;
+    DWORD len = GetPrivateProfileStringW(L"AutoMonitors", NULL, L"", keys, 1024, s->iniPath);
+    for (WCHAR *key = keys; len > 0 && *key && s->autoMonCount < MAX_AUTO_MONITORS;
+         key += wcslen(key) + 1) {
+        if (wcslen(key) >= EDID_ID_MAX)
+            continue;   /* not an id Lumos writes */
+        int i = s->autoMonCount++;
+        wcscpy(s->autoMonIds[i], key);
+        GetPrivateProfileStringW(L"AutoMonitors", key, key, s->autoMonNames[i],
+                                 MONITOR_KEY_MAX, s->iniPath);
+    }
+}
+
+static void SaveAutoMonitors(const Settings *s)
+{
+    WritePrivateProfileSectionW(L"AutoMonitors", L"", s->iniPath);
+    for (int i = 0; i < s->autoMonCount; i++)
+        WritePrivateProfileStringW(L"AutoMonitors", s->autoMonIds[i], s->autoMonNames[i], s->iniPath);
+}
+
+BOOL Settings_AutoMonitorPresent(const Settings *s, const MonitorList *ml)
+{
+    if (s->autoMonCount == 0)
+        return TRUE;
+    for (int i = 0; i < ml->count; i++)
+        for (int k = 0; k < s->autoMonCount; k++)
+            if (ml->monitors[i].edidId[0] && _wcsicmp(ml->monitors[i].edidId, s->autoMonIds[k]) == 0)
+                return TRUE;
+    return FALSE;
 }
 
 void Settings_Load(Settings *s)
@@ -298,6 +331,7 @@ void Settings_Load(Settings *s)
     LoadRanges(s);
     LoadHomeAssistant(s);
     LoadMonitorCurves(s);
+    LoadAutoMonitors(s);
 
     /* Load schedule enabled flag */
     s->scheduleEnabled = (BOOL)GetPrivateProfileIntW(L"Settings", L"ScheduleEnabled", 0, s->iniPath);
@@ -381,6 +415,7 @@ void Settings_Save(Settings *s)
 
     SaveHomeAssistant(s);
     SaveMonitorCurves(s);
+    SaveAutoMonitors(s);
 
     /* Save schedule enabled flag */
     WritePrivateProfileStringW(L"Settings", L"ScheduleEnabled",

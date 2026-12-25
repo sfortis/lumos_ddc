@@ -2,6 +2,7 @@
 #define MONITOR_H
 
 #include <windows.h>
+#include "edid.h"
 
 #undef MAX_MONITORS
 #define MAX_MONITORS 16
@@ -27,6 +28,7 @@ typedef struct {
     int      rangeHi;      /* level at All Monitors 100% */
     MonitorBackend backend;
     WCHAR    wmiInstance[256]; /* WMI InstanceName when backend == BACKEND_WMI */
+    WCHAR    edidId[EDID_ID_MAX];  /* this one monitor (Edid_Id), empty without an EDID */
     BOOL     awaitingAnswer;   /* was controllable on an earlier scan, does not answer now */
 } BrightMonitor;
 
